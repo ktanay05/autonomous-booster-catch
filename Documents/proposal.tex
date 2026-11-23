@@ -1,0 +1,316 @@
+
+\documentclass[conference,letterpaper, 10pt]{IEEEtran}
+\input{macros}
+
+\usepackage{tikz}
+\usetikzlibrary{automata, positioning, arrows, calc}
+
+\tikzstyle{block} = [draw, fill=white, rectangle, minimum height=3em, minimum width=4em, thick]
+\tikzstyle{sum} = [draw, fill=white, circle, thick]
+\tikzstyle{input} = [coordinate]
+\tikzstyle{noise} = [coordinate]
+\tikzstyle{output} = [coordinate]
+\tikzstyle{output1} = [coordinate]
+\tikzstyle{disturbance} = [coordinate]
+\tikzstyle{pinstyle} = [pin edge={to-,thin,black}]
+
+% \newcommand{\orcid}[1]{\href{https://orcid.org/#1}{\textcolor[HTML]{A6CE39}{\aiOrcid}}}
+\usepackage{scalerel}
+
+\usepackage[bookmarks=false, hidelinks]{hyperref}
+\usepackage{cleveref}
+\usepackage{booktabs}
+\crefname{equation}{Eq.}{Eqs.} 
+\renewcommand{\figurename}{Fig.}
+\crefname{figure}{Fig.}{Figs.}
+
+\def\BibTeX{{\rm B\kern-.05em{\sc i\kern-.025em b}\kern-.08em
+T\kern-.1667em\lower.7ex\hbox{E}\kern-.125emX}}
+
+
+\makeatletter 
+\let\old@ps@headings\ps@headings 
+\let\old@ps@IEEEtitlepagestyle\ps@IEEEtitlepagestyle 
+\def\confheader#1{% 
+% for all pages except the first 
+\def\ps@headings{% 
+\old@ps@headings% 
+\def\@oddhead{\strut\hfill#1\hfill\strut}% 
+\def\@evenhead{\strut\hfill#1\hfill\strut}% 
+}% 
+% for the first page 
+\def\ps@IEEEtitlepagestyle{% 
+\old@ps@IEEEtitlepagestyle% 
+\def\@oddhead{\strut\hfill#1\hfill\strut}% 
+\def\@evenhead{\strut\hfill#1\hfill\strut}% 
+}% 
+\ps@headings% 
+} 
+\makeatother 
+
+\usepackage[letterpaper, margin=.75in]{geometry}
+\newgeometry{top=1in, bottom=0.75in, left=0.75in, right=0.75in}
+
+
+\begin{document}
+\title{CSCE642 - Project Proposal\\Deep Reinforcement Learning for Autonomous Rocket Recovery } 
+
+\author{\IEEEauthorblockN{ Priyank Dubey (635009388)\thanks{Graduate Student, \texttt{priyank\_dubey@tamu.edu }} \hspace{0.5in} Tanay Kumar (635008272) \thanks{Graduate Student, \texttt{ktanay@tamu.edu}} \vspace{.1in} }
+\IEEEauthorblockA{Aerospace Engineering, Texas A\&M University,\\ College Station, TX, 77843-3141.
+}}
+
+\maketitle
+%\begin{abstract}
+%\end{abstract}
+
+%\begin{IEEEkeywords}
+
+%\end{IEEEkeywords}
+
+\section{Introduction}
+
+Autonomous rocket recovery is a challenging control problem because the vehicle must accurately control its position, velocity, and orientation under limited fuel and dynamic constraints. Inspired by SpaceX's current ``Mechazilla'' rocket-catching mechanism, this project investigates a three-dimensional rocket landing and catching task using Deep Reinforcement Learning (DRL).
+
+The traditional system consists of a rocket lander and a stationary catcher tower with two chopstick-like arms. We extend this by incorporating certain design changes to increase the flexibility of the system. Unlike a fixed chopstick mechanism, the catch arms can now rotate about the vertical ($z$) axis and extend outward by a limited amount. The catcher itself cannot translate in any direction: it remains at a fixed location. Its only controllable motions are arm rotation about the $z$ axis and arm extension/retraction.
+
+Given the natural coupling between the two systems, the goal is to learn a single policy that jointly controls the rocket and the catcher mechanism. The rocket must approach the catcher with a safe velocity and orientation, while the catcher rotates and extends its arms to align with and catch the rocket. The project will be developed in stages, beginning with a deterministic environment and later introducing uncertainty and noise.
+
+\subsection{Problem Statement}
+
+We aim to train a DRL agent to safely land or catch a rocket in a 3D simulated environment. The agent must coordinate rocket flight control with the catcher-arm motion.
+
+The task includes the following constraints:
+\begin{itemize}
+    \item The rocket has limited fuel.
+    \item The initial position, velocity, and orientation of the rocket may vary across episodes.
+    \item The catcher tower remains fixed in position.
+    \item The arms can rotate only about the vertical $z$ axis.
+    \item The arms can extend outward only up to a fixed maximum extension.
+    \item Arm rotation and extension occur at limited, relatively slow rates.
+    \item The rocket must reach the catcher with sufficiently low relative velocity and safe orientation.
+\end{itemize}
+
+A successful episode occurs when the rocket is aligned with the catcher, enters the valid catch region, and satisfies predefined limits on velocity and orientation. Episodes terminate unsuccessfully if the rocket crashes, misses the catcher, leaves the simulation boundary, runs out of fuel, or exceeds a time limit.
+
+\section{Problem Setup}
+
+\subsection{System Description}
+
+\subsubsection{Rocket Lander}
+
+The rocket is modeled as a rigid body moving in three dimensions. It is subject to gravity and can generate thrust to control its trajectory. Its dynamics include translational motion, rotational motion, fuel consumption, and thrust limits.
+
+The rocket controller must regulate:
+\begin{itemize}
+    \item Position in the $x$, $y$, and $z$ directions.
+    \item Linear velocity in the $x$, $y$, and $z$ directions.
+    \item Orientation, represented using Euler angles or quaternions.
+    \item Angular velocity.
+    \item Flight time and the mass is assumed constant.
+\end{itemize}
+
+\subsubsection{Catcher Mechanism}
+
+The catcher is mounted at a fixed location and cannot translate. It consists of two arms that act as a simplified model of Mechazilla's chopsticks.
+
+The catcher arms have the following capabilities:
+\begin{itemize}
+    \item Rotation about the vertical $z$ axis.
+    \item Outward extension and inward retraction.
+    \item A maximum arm-extension limit.
+    \item A limited rotational speed.
+    \item A limited extension/retraction speed.
+\end{itemize}
+
+The arms cannot move vertically and cannot translate horizontally with respect to the tower. Therefore, the rocket must perform most of the positional correction during its descent, while the catcher provides a limited alignment capability.
+
+\subsection{State and Action Spaces}
+
+\subsubsection{State Space}
+
+The observation provided to the policy will include information about both the rocket and the catcher. A possible state vector contains:
+
+\begin{itemize}
+    \item Rocket position: $(x, y, z)$.
+    \item Rocket linear velocity: $(v_x, v_y, v_z)$.
+    \item Rocket orientation.
+    \item Rocket angular velocity.
+    \item Remaining flight time.
+    \item Relative position between the rocket and the catcher.
+    \item Relative velocity between the rocket and the catcher.
+    \item Current catcher-arm rotation angle about the $z$ axis.
+    \item Current catcher-arm angular velocity.
+    \item Current arm extension length.
+    \item Maximum permitted arm extension.
+\end{itemize}
+
+Using relative positions and velocities should help the policy learn alignment behavior that is centered around the catcher.
+
+\subsubsection{Action Space}
+
+A single policy will output actions for both the rocket and the catcher. The action vector may be written as
+
+\begin{equation}
+    a_t =
+\left[
+u_{\text{thrust}},
+u_{\text{roll}},
+u_{\text{pitch}},
+u_{\text{yaw}},
+u_{\text{arm-rot}},
+u_{\text{arm-ext}}
+\right]
+\end{equation}
+
+The actions correspond to:
+\begin{itemize}
+    \item Rocket thrust magnitude.
+    \item Rocket attitude-control commands, such as roll, pitch, and yaw control.
+    \item Catcher-arm rotation command about the $z$ axis.
+    \item Catcher-arm extension/retraction command.
+\end{itemize}
+
+The action space will likely be continuous. All actions will be clipped according to physical constraints, including maximum thrust, maximum rotation rate, and maximum extension rate.
+
+
+
+\section{Reinforcement Learning Problem Formulation}
+
+We formulate the task as a continuous-control Markov Decision Process (MDP). At each time step, the policy receives state $s_t$, produces an action $a_t$, and receives a scalar reward $r_t$.
+
+We plan to use \textbf{Proximal Policy Optimization (PPO)} as the primary DRL algorithm. PPO is suitable for continuous action spaces and is generally stable for physics-based control tasks. If implementation time permits, we may also consider Soft Actor-Critic (SAC) as an alternative algorithm.
+
+\subsection{Reward Function}
+
+The reward function should encourage a safe, accurate, and fuel-efficient catch. A preliminary formulation is
+
+\[
+R_t =
+R_{\text{catch}}
+- \alpha e_{\text{pos}}
+- \beta d_{\text{vel}}
+- \gamma d_{\text{ori}}
+- \delta f_{\text{used}}
+- \eta c_{\text{arms}},
+\]
+
+where:
+\begin{itemize}
+    \item $R_{\text{catch}}$ is a large positive terminal reward for a successful catch.
+    \item $e_{\text{pos}}$ measures the relative position error between the rocket and the desired catch location.
+    \item $d_{\text{vel}}$ penalizes high relative velocity near the catcher.
+    \item $d_{\text{ori}}$ penalizes unsafe rocket orientation.
+    \item $f_{\text{used}}$ is the fuel used by the rocket which tells the time of flight.
+    \item $c_{\text{arms}}$ penalizes unnecessary or excessive arm movement.
+    \item $\alpha, \beta, \gamma, \delta$, and $\eta$ are tunable reward weights.
+\end{itemize}
+
+Crashes, missed catches, fuel exhaustion, and leaving the allowed flight area will receive negative terminal rewards.
+
+\section{Project Plan}
+
+The project will be completed in three stages.
+
+\subsection{Part 1: Basic 3D Landing and Catching System}
+
+In the first stage, we will implement a deterministic 3D environment containing the rocket and stationary catcher. The arms will be allowed to rotate about the $z$ axis and extend outward within fixed limits.
+
+The agent will be trained from a range of initial conditions, including different initial rocket positions, velocities, and orientations. The purpose of this stage is to determine whether a single learned policy can coordinate rocket control with limited catcher-arm rotation and extension.
+
+At this stage, the simulation will not include substantial uncertainty or noise. The main goal is to establish a working baseline in which the agent learns to successfully approach and catch the rocket under varying but known initial conditions.
+
+\subsection{Part 2: Noise and Uncertainty}
+
+In the second stage, we will introduce noise and uncertainty into the environment. Examples include:
+
+\begin{itemize}
+    \item Process noise in rocket dynamics.
+    \item Noise in thrust magnitude or control execution.
+    \item Noise in position, velocity, and orientation observations.
+    \item Uncertainty in mass, fuel consumption, or inertia parameters.
+    \item Small disturbances such as wind or external forces.
+    \item Noise or delay in catcher-arm rotation and extension.
+\end{itemize}
+
+The purpose of this stage is to study the robustness of the policy trained in the nominal environment. We expect that the deterministic policy may no longer achieve a $100\%$ success rate when exposed to uncertainty. This stage will allow us to identify important failure modes, such as insufficient fuel for correction, incorrect arm alignment, or excessive approach velocity.
+
+\subsection{Part 3: Improving Robustness Under Uncertainty}
+
+In the final stage, we will extend the training setup and, if feasible, the system or policy representation to improve performance under noisy conditions.
+
+Possible approaches include:
+\begin{itemize}
+    \item Training directly with randomized dynamics and noisy observations.
+    \item Using domain randomization over physical parameters, initial conditions, and disturbances.
+    \item Including noise-aware state variables or uncertainty estimates in the policy input.
+    \item Increasing the diversity of training initial conditions.
+    \item Fine-tuning the policy in the noisy environment.
+    \item Modifying reward weights to emphasize robust, low-velocity approaches.
+\end{itemize}
+
+The objective is to demonstrate that training under uncertainty can improve the reliability of the policy compared with a policy trained only in the deterministic environment. Depending on the difficulty of the environment and available compute resources, we will aim for near-complete success under the chosen noise levels.
+
+\section{Training Strategy}
+
+Directly learning the full problem may be difficult. Therefore, we plan to use a curriculum-learning strategy:
+
+\begin{enumerate}
+    \item Train the rocket with simple initial conditions and a fixed catcher configuration.
+    \item Introduce different rocket initial positions and velocities.
+    \item Enable arm rotation about the $z$ axis.
+    \item Enable limited arm extension and retraction.
+    \item Introduce limited fuel.
+    \item Add process noise, observation noise, and uncertain dynamics.
+    \item Retrain or fine-tune the policy using domain randomization.
+\end{enumerate}
+
+This approach gradually increases task complexity and allows us to debug the environment and reward function at each stage.
+
+\section{Results and Analysis}
+
+Our final analysis will be based on simulation rollouts, training curves, and qualitative visualizations of learned trajectories.
+
+We plan to report:
+\begin{itemize}
+    \item Catch success rate under nominal conditions.
+    \item Catch success rate under different levels of uncertainty and noise.
+    \item Average episodic reward during training.
+    \item Average fuel consumed.
+    \item Relative position and velocity errors at the catch point.
+    \item Rocket orientation at the catch point.
+    \item Catcher-arm rotation and extension behavior.
+    \item Example successful and unsuccessful 3D trajectories.
+\end{itemize}
+
+In particular, we will compare the behavior of a policy trained in the deterministic setting with a policy trained or fine-tuned under uncertainty. This comparison will illustrate whether robustness-oriented training improves reliability.
+
+\section{Expected Challenges}
+
+The expected challenges include:
+
+\begin{itemize}
+    \item The task involves high-dimensional 3D position and attitude control.
+    \item The catcher has limited mobility: it can only rotate and extend its arms.
+    \item The arm rotation and extension rates are slow, requiring early coordination.
+    \item Time of flight constraints prevent the rocket from making unlimited corrections.
+    \item Successful catches may initially be rare, making exploration difficult.
+    \item Process and observation noise may substantially reduce performance.
+    \item Reward-function design may lead to undesirable behavior, such as hovering or excessive arm movement.
+\end{itemize}
+
+We will address these challenges through reward shaping, staged training, carefully selected termination conditions, and domain randomization.
+
+
+\section{Conclusion}
+
+This project proposes a 3D Deep Reinforcement Learning framework for autonomous rocket catching using a simplified Mechazilla-inspired mechanism. The catcher is stationary and can only rotate its arms around the vertical axis and extend them outward by a limited amount. A single policy will jointly control the rocket and catcher arms under fuel constraints.
+
+The project will first establish successful landings in a nominal deterministic environment, then study the impact of noise and uncertainty, and finally attempt to improve robustness through training under randomized and uncertain conditions. The final deliverables will include the simulation environment, trained policies, training logs, and visualizations of 3D rocket-catching trajectories.
+
+
+
+
+\bibliographystyle{IEEEtran}
+% \bibliography{refs}
+
+\end{document}

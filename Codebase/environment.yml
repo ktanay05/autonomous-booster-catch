@@ -1,0 +1,19 @@
+# Conda environment for the CSCE-642 project.
+#
+#   conda env create -f environment.yml
+#   conda activate rocketcatch
+#
+# If you already have the course `csce642` environment, you can instead
+# install into it directly:
+#
+#   conda activate csce642
+#   pip install -r requirements.txt
+
+name: rocketcatch
+channels:
+  - conda-forge
+dependencies:
+  - python>=3.11
+  - pip
+  - pip:
+      - -r requirements.txt
