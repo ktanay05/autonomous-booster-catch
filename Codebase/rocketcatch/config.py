@@ -1,0 +1,699 @@
+"""Physical and task configuration for the rocket-catch environment.
+
+Every constant the simulation depends on lives here, as frozen dataclasses, so
+that a curriculum stage is a *data* change rather than a code change and so
+that any number appearing in the report can be traced to one place.
+
+Units are SI throughout: metres, seconds, kilograms, radians, newtons.
+Angles are stored in radians; where a value is more natural in degrees the
+degree figure appears in the comment.
+
+Vehicle parameters correspond to a Falcon 9 first stage on terminal approach.
+The booster is modelled at its *landing* mass -- dry mass plus landing
+propellant reserve -- which is the regime this project simulates. Mass is held
+constant (see `RocketConfig.mass`).
+
+References for the vehicle figures: SpaceX Falcon 9 users' guide and public
+Merlin 1D performance data. The inertia values are a uniform-cylinder
+approximation, documented at `RocketConfig.inertia`.
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass, field, replace
+from typing import Literal
+
+# --------------------------------------------------------------------------
+# Universal constants
+# --------------------------------------------------------------------------
+
+GRAVITY = 9.80665  # m/s^2, standard gravity
+DEG = math.pi / 180.0  # multiply degrees by this to get radians
+
+
+# --------------------------------------------------------------------------
+# Rocket
+# --------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class RocketConfig:
+    """Falcon-9-first-stage booster on terminal approach.
+
+    The thrust model is a single gimbaled Merlin 1D with a hard lower throttle
+    bound. That lower bound is not a detail: it makes the feasible control set
+    non-convex, which is the structural property that motivates a learned
+    policy over convex-optimisation guidance (see the literature review's
+    discussion of lossless convexification).
+    """
+
+    # ---- Geometry and mass ----
+    mass: float = 30_000.0
+    """Constant booster mass [kg]: ~22 t dry + ~8 t landing propellant reserve.
+
+    Mass is held *constant* rather than depleted. The proposal states this
+    explicitly, and it is a deliberate simplification: propellant is still a
+    scarce resource (tracked as a separate budget, see `propellant_budget`),
+    but the mass-depletion coupling is removed. This avoids a class of bugs
+    where a long burn silently changes the vehicle's dynamics mid-episode, at
+    the cost of not modelling the (modest, <30%) mass change over a terminal
+    burn.
+    """
+
+    length: float = 41.2
+    """Overall booster length [m]. Falcon 9 first stage."""
+
+    radius: float = 1.83
+    """Booster outer radius [m]. Falcon 9 diameter is 3.66 m."""
+
+    # ---- Inertia ----
+    @property
+    def inertia(self) -> tuple[float, float, float]:
+        """Principal moments of inertia (Ixx, Iyy, Izz) [kg m^2].
+
+        Uniform solid cylinder about its centre of mass:
+
+            I_transverse = m (3 r^2 + L^2) / 12
+            I_axial      = m r^2 / 2
+
+        A real booster is a thin-walled shell with concentrated engine mass at
+        the base, so the true transverse inertia is somewhat larger and the
+        centre of mass sits lower. The uniform approximation keeps the ratio
+        I_transverse / I_axial ~ 85 realistic, which is what governs the
+        relative difficulty of attitude versus roll control, and the
+        discrepancy is absorbed by the stage-2 inertia randomisation.
+        """
+        i_transverse = self.mass * (3.0 * self.radius**2 + self.length**2) / 12.0
+        i_axial = 0.5 * self.mass * self.radius**2
+        return (i_transverse, i_transverse, i_axial)
+
+    @property
+    def com_to_engine(self) -> float:
+        """Distance from centre of mass to the engine gimbal point [m].
+
+        Uniform-density assumption places the CoM at the geometric centre, so
+        the thrust application point is half a body length below it. This
+        moment arm is what converts gimbal deflection into pitch/yaw torque,
+        so it directly sets the vehicle's attitude authority.
+        """
+        return 0.5 * self.length
+
+    # ---- Propulsion ----
+    max_thrust: float = 845_000.0
+    """Maximum thrust [N]: one Merlin 1D at sea level."""
+
+    min_throttle: float = 0.40
+    """Minimum throttle fraction when the engine is lit [-].
+
+    A liquid engine cannot be throttled continuously to zero. Merlin 1D is
+    quoted at roughly 40% minimum. The admissible thrust set is therefore
+    {0} union [0.4 T_max, T_max], which is non-convex -- the central
+    difficulty that lossless convexification exists to resolve.
+    """
+
+    engine_can_shut_off: bool = False
+    """Whether the policy may command zero thrust.
+
+    Default False: the engine stays lit throughout the terminal phase, so
+    throttle maps onto the connected interval [min_throttle, 1]. Allowing
+    shutoff introduces a genuinely disconnected action set, which is harder
+    to explore and is not needed for a terminal-phase study.
+    """
+
+    gimbal_max: float = 8.0 * DEG
+    """Maximum thrust-vector deflection from the body axis [rad] (8 deg).
+
+    The gimbal is constrained to a *cone*: ||delta|| <= gimbal_max, not a box.
+    Clipping each gimbal axis independently would allow sqrt(2) times the
+    deflection on the diagonal, overstating control authority by 41%.
+    """
+
+    gimbal_rate: float = 30.0 * DEG
+    """Maximum gimbal slew rate [rad/s] (30 deg/s).
+
+    The gimbal is an actuator with finite bandwidth, not an instantaneous
+    command. Rate-limiting it means the commanded deflection is a target that
+    the actual deflection chases, which prevents the policy from exploiting
+    physically impossible instantaneous attitude changes.
+    """
+
+    max_roll_torque: float = 5_000.0
+    """Maximum roll-axis control torque [N m].
+
+    A gimbaled engine mounted on the roll axis produces *no* roll torque, so
+    roll authority must come from a separate effector (cold-gas RCS or grid
+    fins). Modelled here as a direct torque about the body z axis. The value
+    is deliberately modest: roll authority on a real booster is weak compared
+    with pitch/yaw, which is why axial inertia being ~85x smaller than
+    transverse matters.
+    """
+
+    propellant_budget: float = 4_000.0
+    """Propellant available for the terminal phase [kg].
+
+    Consumption is integrated as mdot = T / (Isp * g0), and exhausting the
+    budget terminates the episode. Decoupled from vehicle mass (see `mass`).
+    """
+
+    isp: float = 282.0
+    """Specific impulse [s]. Merlin 1D, sea level."""
+
+    # ---- Derived performance figures ----
+    @property
+    def max_twr(self) -> float:
+        """Maximum thrust-to-weight ratio [-]. ~2.9, so ample authority."""
+        return self.max_thrust / (self.mass * GRAVITY)
+
+    @property
+    def max_decel(self) -> float:
+        """Peak achievable deceleration when thrusting straight up [m/s^2]."""
+        return self.max_thrust / self.mass - GRAVITY
+
+    @property
+    def min_decel(self) -> float:
+        """Vertical acceleration at minimum throttle [m/s^2].
+
+        Negative means the vehicle still accelerates downward at minimum
+        throttle, i.e. the engine cannot hover at its throttle floor. For
+        Falcon 9 figures this is positive (~1.3 m/s^2), meaning minimum
+        throttle slightly exceeds weight -- so the vehicle *cannot* descend at
+        constant velocity with the engine lit, and must instead time a
+        decelerating burn. This is the real 'hoverslam' / suicide-burn
+        constraint and it is what makes burn timing non-trivial.
+        """
+        return self.min_throttle * self.max_thrust / self.mass - GRAVITY
+
+    @property
+    def pitch_authority(self) -> float:
+        """Peak pitch/yaw angular acceleration at full gimbal [rad/s^2].
+
+        tau = T * sin(delta_max) * com_to_engine, then alpha = tau / I.
+        """
+        torque = self.max_thrust * math.sin(self.gimbal_max) * self.com_to_engine
+        return torque / self.inertia[0]
+
+    @property
+    def mdot_max(self) -> float:
+        """Propellant mass flow at full thrust [kg/s]."""
+        return self.max_thrust / (self.isp * GRAVITY)
+
+    def thrust_from_throttle(self, u: float) -> float:
+        """Map a normalised action in [-1, 1] to thrust [N].
+
+        The action is affine onto [min_throttle, 1] * max_thrust, so the
+        throttle floor is enforced by construction rather than by a penalty.
+        """
+        frac = self.min_throttle + 0.5 * (u + 1.0) * (1.0 - self.min_throttle)
+        return float(frac) * self.max_thrust
+
+
+# --------------------------------------------------------------------------
+# Catcher
+# --------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class CatcherConfig:
+    """Mechazilla-inspired catcher tower.
+
+    The tower is fixed in position and cannot translate. The arm assembly has
+    exactly three controllable degrees of freedom:
+
+      * yaw      -- rotation of the whole assembly about the vertical z axis
+      * extend   -- radial extension/retraction of the arms
+      * grip     -- the gap between the two arms (closing is the catch)
+
+    The arms are *fixed in altitude*. This is the single most consequential
+    constraint in the problem: the reachable set of catch points is an annulus
+    at one altitude,
+
+        C = {(r cos th, r sin th, z_catch) : r in [r_min, r_max]}
+
+    so the catcher provides no vertical authority whatsoever, and altitude is
+    the rocket's problem alone.
+    """
+
+    catch_altitude: float = 50.0
+    """Altitude of the arm centreline [m].
+
+    Kept as a configurable field rather than a constant so that a future
+    vertically-actuated variant is a config change, not a refactor.
+    """
+
+    tower_offset: tuple[float, float] = (0.0, 0.0)
+    """Tower (x, y) position [m]. Origin by default; the problem is
+    rotationally symmetric about this axis, which `geometry` exploits."""
+
+    # ---- Yaw ----
+    yaw_rate_max: float = 0.35
+    """Maximum arm yaw rate [rad/s] (~20 deg/s).
+
+    Deliberately slow relative to the descent. A 180 deg azimuth error takes
+    pi / 0.35 ~ 9 s to null, against a terminal descent of order 10-20 s. The
+    policy therefore cannot defer the azimuth decision; it must commit early
+    and hold the rocket to that azimuth. This single number is what creates
+    the error-allocation behaviour the project sets out to study, so it should
+    be changed only deliberately.
+    """
+
+    yaw_accel_max: float = 0.5
+    """Maximum arm yaw angular acceleration [rad/s^2].
+
+    The arm assembly is massive, so its rate cannot change instantaneously.
+    Commands are treated as rate targets reached under this acceleration
+    limit.
+    """
+
+    # ---- Radial extension ----
+    r_min: float = 6.0
+    """Minimum arm radius (fully retracted) [m]."""
+
+    r_max: float = 14.0
+    """Maximum arm radius (fully extended) [m]."""
+
+    ext_rate_max: float = 2.0
+    """Maximum radial extension/retraction speed [m/s]."""
+
+    ext_accel_max: float = 4.0
+    """Maximum radial acceleration [m/s^2]."""
+
+    # ---- Grip ----
+    grip_open: float = 6.0
+    """Arm gap when fully open [m]. Must clear the booster diameter (3.66 m)
+    with margin for approach error."""
+
+    grip_closed: float = 3.5
+    """Arm gap when closed on the vehicle [m]. Slightly under the booster
+    diameter, representing arms bearing on the hardpoints."""
+
+    grip_rate_max: float = 1.5
+    """Maximum grip open/close rate [m/s]."""
+
+    @property
+    def annulus_width(self) -> float:
+        """Radial extent of the reachable set [m]."""
+        return self.r_max - self.r_min
+
+    @property
+    def yaw_time_180(self) -> float:
+        """Time to swing the arms through 180 deg at max rate [s].
+
+        The headline number for why azimuth must be committed early.
+        """
+        return math.pi / self.yaw_rate_max
+
+
+# --------------------------------------------------------------------------
+# Terminal conditions
+# --------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class CatchConditions:
+    """The terminal constraint set defining a successful catch.
+
+    Evaluated on the *interpolated* state at the instant the vehicle crosses
+    the catch plane (see `geometry.interpolate_crossing`). A pointwise test at
+    discrete timesteps would straddle the plane and discard valid catches.
+
+    The clauses partition into three physical groups, and each is logged
+    separately during training, because 'missed the annulus' and 'arrived too
+    fast' are different control failures with different remedies.
+
+    ---- Why v_z <= 2 m/s ----
+
+    Contact dynamics are out of scope: once the arms touch the vehicle, the
+    problem becomes a load-path and energy-absorption question rather than a
+    guidance one. Treating the catch kinematically is only legitimate if the
+    touch is soft enough that the structure is not the binding constraint.
+
+    If the arms arrest the booster over a compliance stroke d, the mean
+    dynamic load is
+
+        F = m v^2 / (2 d)
+
+    which for m = 30 t and d = 0.5 m gives
+
+        v = 1 m/s ->   30 kN  = 0.10 x static weight
+        v = 2 m/s ->  120 kN  = 0.41 x static weight     <-- chosen bound
+        v = 3 m/s ->  270 kN  = 0.92 x static weight
+        v = 5 m/s ->  750 kN  = 2.55 x static weight
+
+    against the mg ~ 294 kN the arms must already carry statically. At 2 m/s
+    the dynamic overshoot stays well below the static design load, so
+    neglecting contact is defensible. Above ~3 m/s it is not.
+
+    Note this makes the velocity clause the *binding* constraint: arresting
+    ~50 m/s to 2 m/s needs roughly 70 m of altitude at the available
+    deceleration, against a 50 m catch plane. That margin is intentionally
+    tight and forces an early burn.
+    """
+
+    max_vertical_speed: float = 2.0
+    """Maximum |v_z| at the catch plane [m/s]. See the load argument above."""
+
+    max_lateral_speed: float = 1.0
+    """Maximum horizontal speed at catch [m/s].
+
+    Tighter than the vertical bound: lateral motion scrapes the vehicle along
+    the arms rather than loading them axially, and the arms have no compliance
+    in that direction.
+    """
+
+    max_radial_error: float = 1.0
+    """Maximum |r_rocket - r_arm| [m]. Set by how far the grip can accommodate
+    a misplaced vehicle."""
+
+    max_azimuth_error: float = 5.0 * DEG
+    """Maximum |theta_rocket - theta_arm| [rad] (5 deg).
+
+    At r ~ 10 m, 5 deg is ~0.87 m of arc, comparable to the radial tolerance.
+    """
+
+    max_tilt: float = 5.0 * DEG
+    """Maximum angle between the body axis and vertical [rad] (5 deg).
+
+    A tilted booster contacts one arm before the other, concentrating load.
+    """
+
+    max_angular_rate: float = 5.0 * DEG
+    """Maximum body angular rate magnitude at catch [rad/s] (5 deg/s)."""
+
+    require_grip_closed: bool = True
+    """Whether the arms must be commanded closed at the catch instant.
+
+    Prevents the degenerate solution of flying a perfect approach through
+    arms that were never actually closed.
+    """
+
+
+# --------------------------------------------------------------------------
+# Initial conditions
+# --------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class InitialConditions:
+    """Distribution over episode start states.
+
+    Only the *terminal* phase is simulated: the vehicle begins a few hundred
+    metres up, already descending, as in the landing-DRL literature. This
+    keeps episodes short enough to train in the available time while
+    preserving the hard part of the problem.
+    """
+
+    altitude_range: tuple[float, float] = (200.0, 300.0)
+    """Initial altitude above ground [m]."""
+
+    radial_range: tuple[float, float] = (20.0, 60.0)
+    """Initial horizontal distance from the tower axis [m]."""
+
+    azimuth_range: tuple[float, float] = (-math.pi, math.pi)
+    """Initial azimuth about the tower [rad]. Full circle by default; the
+    rotational symmetry makes this free, and it forces the arms to actually
+    slew rather than starting conveniently aligned."""
+
+    descent_speed_range: tuple[float, float] = (40.0, 60.0)
+    """Initial downward speed [m/s]."""
+
+    lateral_speed_range: tuple[float, float] = (0.0, 10.0)
+    """Initial horizontal speed magnitude [m/s]."""
+
+    tilt_range: tuple[float, float] = (0.0, 10.0 * DEG)
+    """Initial tilt from vertical [rad], up to 10 deg."""
+
+    angular_rate_range: tuple[float, float] = (0.0, 5.0 * DEG)
+    """Initial body angular rate magnitude [rad/s], up to 5 deg/s."""
+
+    arm_yaw_range: tuple[float, float] = (-math.pi, math.pi)
+    """Initial arm yaw [rad]. Randomised so the policy cannot rely on the
+    arms starting aligned with the vehicle."""
+
+    arm_radius_init: float | None = None
+    """Initial arm radius [m]; None means mid-travel."""
+
+
+# --------------------------------------------------------------------------
+# Simulation
+# --------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class SimConfig:
+    """Integration and episode settings."""
+
+    physics_dt: float = 0.002
+    """MuJoCo integration timestep [s] (500 Hz)."""
+
+    frame_skip: int = 10
+    """Physics steps per control step, giving a 50 Hz control rate."""
+
+    max_episode_time: float = 30.0
+    """Episode time limit [s]."""
+
+    world_radius: float = 400.0
+    """Horizontal boundary [m]; leaving it terminates the episode."""
+
+    max_altitude: float = 600.0
+    """Upper altitude boundary [m]. Prevents the degenerate strategy of
+    climbing away from the task to avoid a crash penalty."""
+
+    enable_contact: bool = False
+    """Whether arm/booster contact is simulated.
+
+    Default False. The catch is adjudicated geometrically on the simulator's
+    own state, with softness enforced as a terminal constraint. Contact
+    dynamics are a structures problem, out of scope here, and tuning the
+    solver to catch a 30 t cylinder without instability is a multi-day task.
+    Set True only for small validation sets or demo video.
+    """
+
+    integrator: Literal["RK4", "implicitfast", "Euler"] = "RK4"
+    """MuJoCo integrator. RK4 for accuracy on smooth, contact-free dynamics."""
+
+    @property
+    def control_dt(self) -> float:
+        """Interval between policy decisions [s]."""
+        return self.physics_dt * self.frame_skip
+
+    @property
+    def control_hz(self) -> float:
+        """Policy decision rate [Hz]."""
+        return 1.0 / self.control_dt
+
+    @property
+    def max_episode_steps(self) -> int:
+        """Episode step limit in control steps."""
+        return int(round(self.max_episode_time / self.control_dt))
+
+
+# --------------------------------------------------------------------------
+# Aerodynamics
+# --------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class AeroConfig:
+    """Simple aerodynamic model.
+
+    Terrestrial return differs from planetary landing chiefly in that the
+    atmosphere is dense enough for drag and wind to be first-order effects
+    rather than negligible. A full aero model is out of scope, so drag is
+    modelled as an axial/transverse quadratic pair, which captures the
+    dominant behaviour: a booster is far more draggy broadside than
+    end-on, so tilting costs speed.
+    """
+
+    enabled: bool = True
+    air_density: float = 1.225
+    """Sea-level air density [kg/m^3]. Constant: over a 300 m descent the
+    true variation is well under 5%."""
+
+    cd_axial: float = 0.8
+    """Drag coefficient along the body axis [-]."""
+
+    cd_transverse: float = 1.2
+    """Drag coefficient broadside [-]."""
+
+    @property
+    def area_axial(self) -> float:
+        """Reference area for axial flow [m^2] (base cross-section)."""
+        return math.pi * 1.83**2
+
+    @property
+    def area_transverse(self) -> float:
+        """Reference area broadside [m^2] (side projection)."""
+        return 2.0 * 1.83 * 41.2
+
+
+# --------------------------------------------------------------------------
+# Top-level task configuration
+# --------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class TaskConfig:
+    """Complete specification of one curriculum stage.
+
+    Assembled from the component configs plus a handful of stage switches.
+    Curriculum stages are produced by `replace()`-ing fields on a base
+    instance, so a stage is data and can be serialised to YAML.
+    """
+
+    rocket: RocketConfig = field(default_factory=RocketConfig)
+    catcher: CatcherConfig = field(default_factory=CatcherConfig)
+    catch: CatchConditions = field(default_factory=CatchConditions)
+    init: InitialConditions = field(default_factory=InitialConditions)
+    sim: SimConfig = field(default_factory=SimConfig)
+    aero: AeroConfig = field(default_factory=AeroConfig)
+
+    # ---- Curriculum switches ----
+    arms_enabled: bool = True
+    """Whether the policy commands the arms.
+
+    False freezes the arms and zeroes their action channels, reducing the
+    task to fixed-target landing -- the stage-2 curriculum step, and the
+    control condition for the decoupled-policy ablation.
+    """
+
+    fuel_limited: bool = True
+    """Whether exhausting the propellant budget terminates the episode."""
+
+    name: str = "base"
+    """Stage identifier, used for run directories and logging."""
+
+    def summary(self) -> str:
+        """Human-readable derived-quantity report.
+
+        Printed at the start of training: these derived numbers are where
+        a misconfigured vehicle shows up, and they are cheap to eyeball.
+        """
+        r, c, s = self.rocket, self.catcher, self.sim
+        lines = [
+            f"Task stage: {self.name}",
+            f"  Vehicle      {r.mass / 1e3:.1f} t, {r.length:.1f} x {2 * r.radius:.2f} m",
+            f"  Max T/W      {r.max_twr:.2f}  (peak decel {r.max_decel:.1f} m/s^2)",
+            f"  Min throttle {r.min_throttle:.0%}  (net accel {r.min_decel:+.2f} m/s^2)",
+            f"  Pitch auth.  {r.pitch_authority:.3f} rad/s^2 at {r.gimbal_max / DEG:.0f} deg gimbal",
+            f"  Inertia      Ixx={r.inertia[0]:.3e}  Izz={r.inertia[2]:.3e} kg m^2",
+            f"  Catch plane  z = {c.catch_altitude:.0f} m",
+            f"  Annulus      r in [{c.r_min:.0f}, {c.r_max:.0f}] m",
+            f"  Arm slew     {c.yaw_rate_max:.2f} rad/s  ({c.yaw_time_180:.1f} s for 180 deg)",
+            f"  Control      {s.control_hz:.0f} Hz, physics {1 / s.physics_dt:.0f} Hz",
+            f"  Episode      {s.max_episode_time:.0f} s ({s.max_episode_steps} steps)",
+            f"  Arms         {'enabled' if self.arms_enabled else 'FROZEN'}",
+            f"  Contact      {'ON' if s.enable_contact else 'off (kinematic catch)'}",
+        ]
+        return "\n".join(lines)
+
+
+# --------------------------------------------------------------------------
+# Curriculum
+# --------------------------------------------------------------------------
+
+
+def stage_hover() -> TaskConfig:
+    """Stage 1: attitude stabilisation and controlled descent.
+
+    Arms frozen, fuel unlimited, starting low and slow with the vehicle
+    nearly upright. The policy only needs to learn to hold attitude and
+    arrest its descent. Terminal tolerances are loose.
+    """
+    return TaskConfig(
+        name="stage1_hover",
+        arms_enabled=False,
+        fuel_limited=False,
+        init=InitialConditions(
+            altitude_range=(120.0, 160.0),
+            radial_range=(0.0, 5.0),
+            descent_speed_range=(5.0, 15.0),
+            lateral_speed_range=(0.0, 2.0),
+            tilt_range=(0.0, 3.0 * DEG),
+            angular_rate_range=(0.0, 1.0 * DEG),
+            arm_yaw_range=(0.0, 0.0),
+        ),
+        catch=CatchConditions(
+            max_vertical_speed=4.0,
+            max_lateral_speed=3.0,
+            max_radial_error=4.0,
+            max_azimuth_error=30.0 * DEG,
+            max_tilt=15.0 * DEG,
+            max_angular_rate=15.0 * DEG,
+            require_grip_closed=False,
+        ),
+    )
+
+
+def stage_fixed_azimuth() -> TaskConfig:
+    """Stage 2: precision approach to a *stationary* catcher.
+
+    The arms are frozen but the vehicle now starts off-axis at realistic
+    descent speeds, so it must fly to a specific point on the annulus. This
+    isolates the rocket-control problem from the coordination problem, and is
+    the control condition for the decoupled-policy ablation.
+    """
+    return TaskConfig(
+        name="stage2_fixed_azimuth",
+        arms_enabled=False,
+        fuel_limited=False,
+        init=InitialConditions(
+            altitude_range=(180.0, 240.0),
+            radial_range=(10.0, 30.0),
+            descent_speed_range=(25.0, 45.0),
+            lateral_speed_range=(0.0, 5.0),
+            tilt_range=(0.0, 5.0 * DEG),
+            angular_rate_range=(0.0, 2.0 * DEG),
+            arm_yaw_range=(0.0, 0.0),
+        ),
+        catch=CatchConditions(
+            max_vertical_speed=3.0,
+            max_lateral_speed=2.0,
+            max_radial_error=2.0,
+            max_azimuth_error=15.0 * DEG,
+            max_tilt=10.0 * DEG,
+            max_angular_rate=10.0 * DEG,
+            require_grip_closed=False,
+        ),
+    )
+
+
+def stage_full_catch() -> TaskConfig:
+    """Stage 3: the full task. Arms live, full initial dispersion, fuel limited.
+
+    This is where the coordination problem appears: arm yaw is slow enough
+    that the policy must commit to a catch azimuth early and then hold the
+    vehicle to it, trading rocket manoeuvring (which costs propellant and
+    risks attitude excursions) against arm motion (cheap but rate-limited).
+    """
+    return TaskConfig(
+        name="stage3_full_catch",
+        arms_enabled=True,
+        fuel_limited=True,
+    )
+
+
+def stage_noisy() -> TaskConfig:
+    """Stage 4: the full task under noise and uncertainty.
+
+    Identical dynamics to stage 3; the noise channels live in
+    `randomize.NoiseConfig` and are attached by the environment. Separated
+    so that the stage-3 policy can be evaluated here *without retraining*,
+    which is the project's headline robustness comparison.
+    """
+    return replace(stage_full_catch(), name="stage4_noisy")
+
+
+CURRICULUM = {
+    "stage1_hover": stage_hover,
+    "stage2_fixed_azimuth": stage_fixed_azimuth,
+    "stage3_full_catch": stage_full_catch,
+    "stage4_noisy": stage_noisy,
+}
+
+
+def get_stage(name: str) -> TaskConfig:
+    """Look up a curriculum stage by name."""
+    if name not in CURRICULUM:
+        raise KeyError(f"unknown stage {name!r}; available: {sorted(CURRICULUM)}")
+    return CURRICULUM[name]()
