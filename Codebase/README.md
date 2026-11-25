@@ -158,3 +158,143 @@ Two details that are easy to get wrong and expensive to debug later:
   policy-invariant and therefore cannot create a loitering optimum — a failure
   mode that a naively integrated position penalty would introduce. Every reward
   component is logged separately to TensorBoard.
+
+---
+
+## Reinforcement learning design
+
+### Algorithm: PPO
+
+**Proximal Policy Optimization** ([Schulman et al. 2017](https://arxiv.org/abs/1707.06347)),
+via Stable-Baselines3, with GAE($\lambda$) advantage estimation.
+
+Chosen because it is the de facto standard for this problem class — the
+6-DoF powered-descent literature (Gaudet et al.) uses it, it handles the
+6-D continuous action space natively, and it is robust to hyperparameters,
+which matters when there is no budget for a large sweep. **SAC** is retained
+as the designated alternative: it is roughly an order of magnitude more
+sample-efficient, so if simulator throughput rather than gradient steps
+becomes the bottleneck, the trade favours it.
+
+Implementation hygiene is treated as mandatory rather than optional, following
+the finding that much of PPO's reported advantage comes from ancillary details
+rather than the clipped objective itself: observation normalization, advantage
+normalization, orthogonal initialization, gradient clipping, learning-rate
+annealing, and value-loss clipping.
+
+Results are reported over **multiple seeds with dispersion**, never a single
+best run.
+
+### Action space (6-D continuous, all in `[-1, 1]`)
+
+| Index | Action | Mapping |
+|---|---|---|
+| 0 | Throttle | affine onto $[0.4, 1.0] \times T_{max}$ — the floor is enforced by construction |
+| 1–2 | Gimbal | clipped into a **cone** $\lVert\delta\rVert \le 8°$, rate-limited to 30°/s |
+| 3 | Roll torque | separate effector (RCS / grid fins); a gimbal on the roll axis produces no roll torque |
+| 4 | Arm yaw rate | rate target, reached under an acceleration limit |
+| 5 | Arm extension rate | rate target, with hard travel stops |
+
+The gimbal is clipped to a cone rather than per-axis: independent clipping
+would permit $\sqrt2$ times the deflection on the diagonal, overstating
+control authority by 41%. The throttle floor makes the admissible thrust set
+non-convex, which is the structural property that motivates a learned policy
+over convex-optimization guidance.
+
+### Reward function
+
+The proposal's structure, with the dense terms delivered as **potential-based
+shaping**:
+
+$$R_t = \underbrace{R_{\text{term}}}_{\text{sparse}} + \underbrace{\sum_i w_i\left[\gamma\Phi_i(s') - \Phi_i(s)\right]}_{\text{shaped, policy-invariant}} - \underbrace{\left(c_f \dot m \Delta t + c_a \lVert u_{\text{arm}}\rVert + c_g \lVert\delta\rVert + c_t\right)}_{\text{rate costs}}$$
+
+**Why shaping rather than penalties.** A per-step position penalty integrates
+over time, so return depends on how *long* the vehicle spends away from the
+target. That creates a perverse optimum: when a catch is risky, hovering near
+the tower accumulating small penalties can beat committing to an approach that
+might fail. Ng et al.'s result is the structural fix — a shaping term
+$\gamma\Phi(s') - \Phi(s)$ leaves the optimal policy unchanged for *any*
+$\Phi$, and telescopes over a trajectory to $\gamma^T\Phi(s_T) - \Phi(s_0)$.
+It therefore depends only on endpoints, never on the path or its duration, so
+it cannot make loitering attractive. This is verified numerically in
+`tests/test_rewards.py::TestPolicyInvariance`: a detour and a direct path to
+the same endpoint earn identical shaping.
+
+Quantities whose time integral *is* the physical quantity of interest —
+propellant flow, arm effort, elapsed time — remain ordinary accumulating
+costs. A constant per-step cost `c_time` is what makes loitering strictly
+unprofitable, since shaping alone is path-independent.
+
+**The five potentials**, each bounded in $[-1, 0]$ and maximal at the goal:
+
+| Term | Form | Purpose |
+|---|---|---|
+| Position | $-d/(d + 60)$ | approach to the grip |
+| Velocity | proximity-gated speed | slow down *near* the target only |
+| **Envelope** | $-v_{\text{excess}}/(v_{\text{excess}} + 10)$ | **burn timing** |
+| Attitude | $(\cos\phi_{\text{tilt}} - 1)/2$ | stay upright |
+| Alignment | proximity-gated $\lvert\theta_{\text{rel}}\rvert$ | arm/vehicle coordination |
+
+Bounded potentials matter: an unbounded $\Phi$ makes the shaping increment
+scale with the initial standoff, so the effective learning rate would depend
+on the initial condition.
+
+The **descent envelope** carries the burn-timing signal, which proximity
+gating alone cannot provide:
+
+$$v_{\text{limit}}(h) = \min\left(v_{\max},\ \sqrt{2 a_{\text{eff}} h} + v_{\text{td}}\right)$$
+
+This is the hoverslam profile — the fastest descent from which the vehicle can
+still stop. It is a speed *limit*, not a setpoint, so only exceeding it is
+penalized; a symmetric penalty would punish a cautious descent equally and
+push the policy to dive at the ceiling. With $a_{\text{eff}} = 9$ m/s²
+(49% of peak deceleration) the profile is flyable with authority in reserve at
+every altitude, and its 1.5 m/s floor sits under the 2 m/s terminal tolerance
+so flying it exactly yields a valid catch.
+
+**Terminal rewards**, ordered so every gradient is informative:
+
+```
+catch +400  >  timeout -20  >  miss -50  >  crash = out_of_bounds -100
+```
+
+A near-miss at the right altitude beats hitting the ground, so "reached the
+catch plane" registers as progress. `out_of_bounds` is matched to `crash` so
+that flying away is not an escape from a bad approach.
+
+**Weight validation.** `RewardConfig.validate()` checks the weights against
+known degenerate optima before a run starts: catch bonus below the reachable
+accumulated cost, bounds penalty softer than crash, arm cost high enough to
+park the arms, zero time cost. It caught a real misconfiguration on first
+run — the initial 200 bonus sat below the 258 worst-case cost, making a cheap
+failure preferable to an expensive success.
+
+**Per-component logging.** Every reward term is logged separately to
+TensorBoard. The degenerate solutions above are each distinguishable only by
+their signature *across* components and are invisible in the scalar sum, so
+logging only the total would make them undiagnosable.
+
+### Observation
+
+Assembled from named slices (`rocket` / `catcher` / `relative`) so the
+decoupled two-policy ablation is a config flag, not a rewrite.
+
+- **Attitude is never Euler angles.** The policy receives the body-frame
+  gravity direction (what an accelerometer actually measures) plus body rates.
+  Continuous everywhere on SO(3), no gimbal lock, no wrap discontinuity.
+- **Angles enter as $(\sin\theta, \cos\theta)$.**
+- **Relative azimuth** $\theta_{\text{rel}} = \theta_{\text{rocket}} - \theta_{\text{arm}}$
+  replaces two absolute angles, exploiting rotational symmetry about the tower
+  axis to remove a nuisance dimension.
+
+### Evaluation
+
+- Catch success rate over large randomized episode sets, with confidence
+  intervals
+- Terminal error distributions in position, velocity, and attitude
+- **Failure mode breakdown by clause** — "missed the annulus" and "arrived too
+  fast" are different control failures with different remedies
+- Propellant consumed
+- Sensitivity of success rate to each noise channel independently
+- Stage 5 (randomized retraining) vs. stage 3 (deterministic) evaluated under
+  noise — the project's headline robustness comparison
