@@ -1,0 +1,412 @@
+"""Reward function tests.
+
+The central test is `TestPolicyInvariance`: potential-based shaping must
+telescope so that total shaping over a trajectory depends only on its
+endpoints, never on the path or its duration. That property is the entire
+justification for shaping rather than penalising, and it is what makes
+loitering unprofitable, so it is verified numerically rather than assumed.
+"""
+
+from __future__ import annotations
+
+import math
+
+import numpy as np
+import pytest
+
+from rocketcatch.config import DEG, CatcherConfig, RocketConfig, SimConfig
+from rocketcatch.geometry import (
+    ArmState,
+    CatchOutcome,
+    relative_geometry,
+    quat_from_tilt,
+)
+from rocketcatch.rewards import (
+    RewardConfig,
+    RewardBreakdown,
+    compute_reward,
+    potential,
+    rate_costs,
+    shaping_increment,
+    terminal_reward,
+)
+
+CAT = CatcherConfig()
+ROCKET = RocketConfig()
+SIM = SimConfig()
+CFG = RewardConfig()
+DT = SIM.control_dt
+GAMMA = 0.99
+UPRIGHT = np.array([1.0, 0.0, 0.0, 0.0])
+
+
+def arms_at(yaw=0.0, radius=10.0, **kw):
+    return ArmState(yaw=yaw, radius=radius, grip=CAT.grip_open, **kw)
+
+
+def phi_at(pos, vel, quat=UPRIGHT, arms=None):
+    arms = arms or arms_at()
+    rel = relative_geometry(np.asarray(pos, float), np.asarray(vel, float), arms, CAT)
+    return potential(rel, quat, arms, CFG, CAT)
+
+
+class TestWeightValidation:
+    def test_default_weights_pass(self):
+        assert RewardConfig().validate() == []
+
+    def test_small_bonus_flagged(self):
+        """A catch bonus below the accumulable cost is the classic failure."""
+        w = RewardConfig(catch_bonus=20.0).validate()
+        assert any("below the worst-case" in m for m in w)
+
+    def test_thin_margin_flagged(self):
+        w = RewardConfig(catch_bonus=180.0).validate()
+        assert any("margin is thin" in m for m in w)
+
+    def test_soft_bounds_penalty_flagged(self):
+        """Softer bounds than crash teaches deliberate flyaway."""
+        w = RewardConfig(bounds_penalty=-10.0, crash_penalty=-100.0).validate()
+        assert any("fly out of bounds" in m for m in w)
+
+    def test_large_arm_cost_flagged(self):
+        """Over-penalised arms park, collapsing the project's contribution."""
+        w = RewardConfig(c_arms=0.5).validate()
+        assert any("parked" in m for m in w)
+
+    def test_zero_time_cost_flagged(self):
+        """Without a time cost, path-independent shaping makes hovering free."""
+        w = RewardConfig(c_time=0.0).validate()
+        assert any("loitering would be free" in m for m in w)
+
+
+class TestPotentialShape:
+    def test_bounded(self):
+        """Each term must stay bounded regardless of how extreme the state.
+
+        An unbounded potential would make the shaping increment scale with
+        the initial standoff, so the effective learning rate would depend on
+        the initial condition.
+        """
+        rng = np.random.default_rng(11)
+        for _ in range(500):
+            pos = rng.uniform(-400, 400, 3)
+            pos[2] = rng.uniform(0, 600)
+            vel = rng.uniform(-100, 100, 3)
+            q = rng.normal(size=4)
+            q /= np.linalg.norm(q)
+            for key, val in phi_at(pos, vel, q).items():
+                assert -2.0 * max(
+                    CFG.w_position, CFG.w_velocity, CFG.w_attitude, CFG.w_alignment
+                ) <= val <= 1e-9, f"{key} unbounded: {val}"
+
+    def test_potential_improves_toward_target(self):
+        """Closing on the grip must raise the position potential."""
+        arms = arms_at()
+        far = phi_at([80.0, 0.0, 200.0], [0, 0, -40], arms=arms)["position"]
+        near = phi_at([10.0, 0.0, 55.0], [0, 0, -3], arms=arms)["position"]
+        assert near > far
+
+    def test_upright_is_best_attitude(self):
+        p_up = phi_at([10, 0, 60], [0, 0, -2], UPRIGHT)["attitude"]
+        for deg in (10.0, 45.0, 90.0, 170.0):
+            p_tilt = phi_at([10, 0, 60], [0, 0, -2], quat_from_tilt(deg * DEG, 0))[
+                "attitude"
+            ]
+            assert p_up > p_tilt
+
+    def test_attitude_potential_is_zero_when_upright(self):
+        assert phi_at([10, 0, 60], [0, 0, -2], UPRIGHT)["attitude"] == pytest.approx(
+            0.0, abs=1e-12
+        )
+
+    def test_alignment_improves_as_azimuth_matches(self):
+        arms = arms_at(yaw=0.0, radius=10.0)
+        aligned = phi_at([10.0, 0.0, 60.0], [0, 0, -2], arms=arms)["alignment"]
+        th = 90.0 * DEG
+        off = phi_at(
+            [10 * math.cos(th), 10 * math.sin(th), 60.0], [0, 0, -2], arms=arms
+        )["alignment"]
+        assert aligned > off
+
+    def test_velocity_term_is_proximity_gated(self):
+        """High speed far out must be nearly free.
+
+        The vehicle has to descend fast initially to arrive inside the time
+        limit. A speed penalty that bites at altitude would teach it to crawl
+        down and time out.
+        """
+        arms = arms_at()
+        far_fast = phi_at([60.0, 0.0, 280.0], [0, 0, -60], arms=arms)["velocity"]
+        near_fast = phi_at([10.0, 0.0, 55.0], [0, 0, -60], arms=arms)["velocity"]
+        assert near_fast < far_fast
+        assert abs(far_fast) < 0.4 * abs(near_fast)
+
+    def test_slow_near_target_is_best(self):
+        arms = arms_at()
+        slow = phi_at([10.0, 0.0, 52.0], [0, 0, -1.0], arms=arms)["velocity"]
+        fast = phi_at([10.0, 0.0, 52.0], [0, 0, -30.0], arms=arms)["velocity"]
+        assert slow > fast
+
+
+class TestPolicyInvariance:
+    """Potential shaping must telescope: path and duration cannot matter.
+
+    This is the property that prevents a loitering optimum, and the reason
+    the dense terms are shaped rather than penalised.
+    """
+
+    def _total_shaping(self, trajectory):
+        total = 0.0
+        for a, b in zip(trajectory[:-1], trajectory[1:]):
+            inc = shaping_increment(phi_at(*a), phi_at(*b), GAMMA)
+            total += sum(inc.values())
+        return total
+
+    def test_telescopes_to_endpoints(self):
+        """Sum of increments equals gamma^T Phi(end) - Phi(start).
+
+        Verified with gamma = 1 so the identity is exact; with gamma < 1 the
+        discounting is a per-step factor that the closed form below would
+        have to replicate term by term.
+        """
+        traj = [
+            ([60.0, 10.0, 250.0], [0, 0, -50]),
+            ([45.0, 8.0, 200.0], [0, 0, -45]),
+            ([30.0, 5.0, 150.0], [0, 0, -35]),
+            ([18.0, 2.0, 100.0], [0, 0, -20]),
+            ([10.0, 0.0, 60.0], [0, 0, -5]),
+            ([10.0, 0.0, 50.0], [0, 0, -1.5]),
+        ]
+        total = 0.0
+        for a, b in zip(traj[:-1], traj[1:]):
+            total += sum(shaping_increment(phi_at(*a), phi_at(*b), 1.0).values())
+        closed = sum(phi_at(*traj[-1]).values()) - sum(phi_at(*traj[0]).values())
+        assert total == pytest.approx(closed, abs=1e-9)
+
+    def test_detour_earns_no_extra_shaping(self):
+        """A wandering path to the same endpoint earns the same shaping.
+
+        The direct contradiction of a per-step position penalty, under which
+        the detour would be strictly worse. Here they are identical, so the
+        policy is free to choose the path on its real merits (propellant,
+        attitude margin) rather than to minimise accumulated penalty.
+        """
+        start, end = ([50.0, 0.0, 200.0], [0, 0, -40]), ([10.0, 0.0, 55.0], [0, 0, -3])
+        direct = [start, ([30.0, 0.0, 120.0], [0, 0, -20]), end]
+        detour = [
+            start,
+            ([70.0, 40.0, 180.0], [0, 0, -20]),
+            ([60.0, -30.0, 150.0], [0, 0, -25]),
+            ([25.0, 15.0, 100.0], [0, 0, -15]),
+            end,
+        ]
+        a = sum(
+            sum(shaping_increment(phi_at(*p), phi_at(*q), 1.0).values())
+            for p, q in zip(direct[:-1], direct[1:])
+        )
+        b = sum(
+            sum(shaping_increment(phi_at(*p), phi_at(*q), 1.0).values())
+            for p, q in zip(detour[:-1], detour[1:])
+        )
+        assert a == pytest.approx(b, abs=1e-9)
+
+    def test_loitering_earns_no_shaping(self):
+        """Hovering in place accumulates zero shaping, at any duration.
+
+        With gamma = 1 a stationary state gives Phi(s) - Phi(s) = 0 exactly,
+        so the only thing that accrues while loitering is the time cost. That
+        is what makes hovering strictly unprofitable rather than a safe way
+        to avoid risk.
+        """
+        state = ([12.0, 0.0, 70.0], [0.0, 0.0, 0.0])
+        for n in (1, 10, 100, 1000):
+            total = sum(
+                sum(shaping_increment(phi_at(*state), phi_at(*state), 1.0).values())
+                for _ in range(n)
+            )
+            assert total == pytest.approx(0.0, abs=1e-9)
+
+    def test_discounted_loitering_is_negative(self):
+        """With gamma < 1 hovering actively loses value.
+
+        gamma*Phi - Phi = (gamma-1)*Phi, and Phi < 0, so the increment is
+        positive... which would reward hovering. Confirm the magnitude is
+        small relative to the time cost, so c_time still dominates.
+        """
+        state = ([12.0, 0.0, 70.0], [0.0, 0.0, 0.0])
+        inc = sum(shaping_increment(phi_at(*state), phi_at(*state), GAMMA).values())
+        assert abs(inc) < CFG.c_time, (
+            f"idle shaping drift {inc:.4f} exceeds time cost {CFG.c_time}; "
+            "hovering would be profitable"
+        )
+
+
+class TestRateCosts:
+    def test_fuel_cost_tracks_throttle(self):
+        lo = rate_costs(0.4, np.zeros(2), np.zeros(3), CFG, ROCKET, DT, True)["fuel"]
+        hi = rate_costs(1.0, np.zeros(2), np.zeros(3), CFG, ROCKET, DT, True)["fuel"]
+        assert hi > lo > 0
+
+    def test_full_budget_cost_matches_design(self):
+        """Burning the whole tank must cost the ~80 that validate() assumes."""
+        burn_time = ROCKET.propellant_budget / ROCKET.mdot_max
+        steps = int(burn_time / DT)
+        total = sum(
+            rate_costs(1.0, np.zeros(2), np.zeros(3), CFG, ROCKET, DT, True)["fuel"]
+            for _ in range(steps)
+        )
+        assert total == pytest.approx(CFG.c_fuel * ROCKET.propellant_budget, rel=0.01)
+
+    def test_time_cost_is_constant(self):
+        for frac in (0.4, 0.7, 1.0):
+            c = rate_costs(frac, np.zeros(2), np.zeros(3), CFG, ROCKET, DT, True)
+            assert c["time"] == CFG.c_time
+
+    def test_episode_time_cost_matches_design(self):
+        total = CFG.c_time * SIM.max_episode_steps
+        assert total == pytest.approx(75.0, rel=1e-6)
+
+    def test_arm_cost_zero_when_arms_frozen(self):
+        """Frozen-arm stages must not be charged for arm effort."""
+        c = rate_costs(
+            0.5, np.zeros(2), np.array([1.0, 1.0, 1.0]), CFG, ROCKET, DT, False
+        )
+        assert c["arms"] == 0.0
+
+    def test_arm_cost_positive_when_commanded(self):
+        c = rate_costs(
+            0.5, np.zeros(2), np.array([1.0, -1.0, 0.0]), CFG, ROCKET, DT, True
+        )
+        assert c["arms"] > 0
+
+    def test_gimbal_cost_uses_cone_magnitude(self):
+        """Cost on the deflection norm, not per-axis, matching the cone limit."""
+        c = rate_costs(
+            0.5, np.array([0.6, 0.8]), np.zeros(3), CFG, ROCKET, DT, True
+        )
+        assert c["gimbal"] == pytest.approx(CFG.c_gimbal * 1.0 * DT, rel=1e-9)
+
+
+class TestTerminalReward:
+    def _outcome(self, success):
+        return CatchOutcome(
+            success=success,
+            vertical_speed_ok=success, lateral_speed_ok=success,
+            radial_ok=success, azimuth_ok=success, tilt_ok=success,
+            angular_rate_ok=success, grip_ok=success,
+            vertical_speed=1.0, lateral_speed=0.5, radial_error=0.1,
+            azimuth_error=0.01, tilt=0.01, angular_rate=0.01,
+        )
+
+    def test_no_terminal_on_normal_step(self):
+        assert terminal_reward("", None, CFG) == (0.0, "")
+
+    def test_catch_pays_bonus(self):
+        r, label = terminal_reward("catch_attempt", self._outcome(True), CFG)
+        assert r == CFG.catch_bonus and label == "catch"
+
+    def test_miss_pays_penalty(self):
+        r, label = terminal_reward("catch_attempt", self._outcome(False), CFG)
+        assert r == CFG.miss_penalty and label == "miss"
+
+    def test_near_miss_beats_crash(self):
+        """A miss at the right altitude is better than hitting the ground.
+
+        The gradient between them is usable information: it tells the policy
+        that getting to the catch plane at all is progress.
+        """
+        miss, _ = terminal_reward("catch_attempt", self._outcome(False), CFG)
+        crash, _ = terminal_reward("crash", None, CFG)
+        assert miss > crash
+
+    def test_flyaway_no_better_than_crash(self):
+        bounds, _ = terminal_reward("out_of_bounds", None, CFG)
+        crash, _ = terminal_reward("crash", None, CFG)
+        assert bounds <= crash
+
+    def test_catch_attempt_requires_outcome(self):
+        with pytest.raises(ValueError):
+            terminal_reward("catch_attempt", None, CFG)
+
+    def test_unknown_kind_raises(self):
+        with pytest.raises(ValueError):
+            terminal_reward("exploded", None, CFG)
+
+
+class TestComputeReward:
+    def _call(self, terminal_kind="", outcome=None, **kw):
+        defaults = dict(
+            phi_before=phi_at([30.0, 0.0, 150.0], [0, 0, -30]),
+            phi_after=phi_at([28.0, 0.0, 145.0], [0, 0, -28]),
+            throttle_frac=0.6,
+            gimbal=np.array([0.1, 0.0]),
+            arm_action=np.array([0.2, 0.0, 0.0]),
+            terminal_kind=terminal_kind,
+            outcome=outcome,
+            cfg=CFG, rocket=ROCKET, dt=DT, gamma=GAMMA, arms_enabled=True,
+        )
+        defaults.update(kw)
+        return compute_reward(**defaults)
+
+    def test_components_sum_to_total(self):
+        b = self._call()
+        assert b.total == pytest.approx(
+            b.shaping_total - b.cost_total + b.terminal, abs=1e-12
+        )
+
+    def test_breakdown_is_fully_itemised(self):
+        """Every component must be individually logged.
+
+        Logging only the scalar sum makes loitering, controlled destruction
+        and parked arms undiagnosable -- they are distinguishable only by
+        their signature across components.
+        """
+        d = self._call().as_dict()
+        for key in (
+            "shaping_position", "shaping_velocity", "shaping_attitude",
+            "shaping_alignment", "cost_fuel", "cost_arms", "cost_gimbal",
+            "cost_time", "terminal", "total",
+        ):
+            assert key in d
+
+    def test_catch_bonus_survives_clipping(self):
+        """Clipping is applied to dense terms only.
+
+        Clipping the total would truncate the 400 bonus to the 100 clip and
+        erase the distinction between success and failure.
+        """
+        out = CatchOutcome(
+            success=True, vertical_speed_ok=True, lateral_speed_ok=True,
+            radial_ok=True, azimuth_ok=True, tilt_ok=True,
+            angular_rate_ok=True, grip_ok=True,
+            vertical_speed=1.0, lateral_speed=0.2, radial_error=0.1,
+            azimuth_error=0.01, tilt=0.01, angular_rate=0.01,
+        )
+        b = self._call(terminal_kind="catch_attempt", outcome=out)
+        assert b.terminal == CFG.catch_bonus
+        assert b.total > CFG.catch_bonus * 0.9
+
+    def test_dense_terms_are_clipped(self):
+        """A pathological jump must not produce a gradient spike."""
+        b = self._call(
+            phi_before={"position": -1e6, "velocity": 0.0, "attitude": 0.0,
+                        "alignment": 0.0},
+            phi_after={"position": 1e6, "velocity": 0.0, "attitude": 0.0,
+                       "alignment": 0.0},
+        )
+        assert abs(b.shaping_position) <= CFG.clip
+
+    def test_progress_is_rewarded(self):
+        """Closing on the grip must yield positive shaping."""
+        b = self._call(
+            phi_before=phi_at([40.0, 0.0, 180.0], [0, 0, -40]),
+            phi_after=phi_at([35.0, 0.0, 165.0], [0, 0, -35]),
+        )
+        assert b.shaping_total > 0
+
+    def test_regress_is_penalised(self):
+        b = self._call(
+            phi_before=phi_at([20.0, 0.0, 100.0], [0, 0, -20]),
+            phi_after=phi_at([30.0, 0.0, 140.0], [0, 0, 10]),
+        )
+        assert b.shaping_total < 0

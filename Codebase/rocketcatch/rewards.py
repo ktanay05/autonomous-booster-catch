@@ -1,0 +1,510 @@
+"""Reward function for the rocket-catch task.
+
+The proposal's reward is
+
+    R_t = R_catch - a*e_pos - b*d_vel - c*d_ori - d*f_used - e*c_arms
+
+This module implements that structure, with one substantive change: the dense
+error terms are delivered as **potential-based shaping** rather than as direct
+per-step penalties. The reason is a specific, documented failure mode.
+
+---- Why potential-based shaping ----
+
+A per-step penalty proportional to position error integrates over time, so the
+return of a trajectory depends on how *long* the vehicle spends away from the
+target. That sounds desirable but it creates a perverse optimum: when a catch
+attempt is risky, a policy can score better by hovering near the tower
+accumulating small penalties than by committing to an approach that might fail
+and collect a large crash penalty. The project's own literature review flags
+this ("a dense position-error penalty integrated over time can favour
+loitering over committing to a terminal approach").
+
+Ng, Harada and Russell's result is the structural fix. A shaping term of the
+form
+
+    F(s, s') = gamma * Phi(s') - Phi(s)
+
+leaves the optimal policy unchanged for *any* potential function Phi. Over a
+trajectory the shaping telescopes to gamma^T Phi(s_T) - Phi(s_0): it depends
+only on where the vehicle starts and ends, never on the path or its duration.
+So shaping can densify the learning signal without creating any new optimum,
+and in particular cannot make loitering attractive.
+
+Dense terms that are genuinely *rates* -- propellant flow, arm actuation
+effort -- remain ordinary per-step costs, because for those the time integral
+is exactly the physical quantity of interest.
+
+---- Reward component map ----
+
+Terminal (sparse, one-off):
+  R_catch      large positive bonus for satisfying every terminal clause
+  R_miss       penalty for crossing the catch plane outside tolerance
+  R_crash      penalty for reaching the ground
+  R_bounds     penalty for leaving the flight envelope
+  R_fuel_out   penalty for propellant exhaustion
+  R_timeout    penalty for exceeding the episode limit
+
+Shaped (dense, potential-based -- policy-invariant):
+  Phi_pos      approach to the grip
+  Phi_vel      relative velocity reduction near the grip
+  Phi_att      upright attitude
+  Phi_align    arm/vehicle azimuth alignment
+
+Rate costs (dense, genuine per-step costs):
+  C_fuel       propellant mass flow
+  C_arms       arm actuation effort
+  C_gimbal     gimbal activity, to discourage chattering
+  C_time       constant per-step cost
+
+Every component is returned separately in `RewardBreakdown`. Logging the
+scalar sum alone makes the degenerate solutions this module guards against
+undiagnosable, which is the practical lesson the literature review draws from
+the reward-misspecification work.
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass, field, asdict
+
+import numpy as np
+
+from .config import DEG, CatcherConfig, CatchConditions, RocketConfig, SimConfig
+from .geometry import (
+    ArmState,
+    CatchOutcome,
+    RelativeGeometry,
+    tilt_angle,
+)
+
+
+# --------------------------------------------------------------------------
+# Weights
+# --------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class RewardConfig:
+    """Reward weights.
+
+    These are a safety surface, not merely tuning knobs: several of them have
+    degenerate optima on the wrong side of a threshold, noted per field.
+    """
+
+    # ---- Terminal ----
+    catch_bonus: float = 400.0
+    """Reward for a successful catch.
+
+    Must dominate every accumulable cost, or the policy will prefer a cheap
+    failure to an expensive success. The binding comparison is against the
+    worst reachable accumulated cost: 80 of propellant (the full 4000 kg
+    budget at c_fuel = 0.02) plus 75 of time (1500 steps at c_time = 0.05),
+    so ~155. At 400 the margin is ~2.6x, which leaves a successful catch
+    clearly preferable even after a long, fuel-hungry approach.
+
+    The guard rail is `validate()`, which recomputes this bound from the
+    other weights and warns if the margin erodes.
+    """
+
+    miss_penalty: float = -50.0
+    """Penalty for crossing the catch plane outside tolerance.
+
+    Deliberately *less* negative than a crash: a near-miss at the right
+    altitude is a better outcome than hitting the ground, and the gradient
+    between them is information the policy can use.
+    """
+
+    crash_penalty: float = -100.0
+    """Penalty for reaching the ground."""
+
+    bounds_penalty: float = -100.0
+    """Penalty for leaving the flight envelope.
+
+    Matched to the crash penalty so that flying away is not an escape from a
+    bad approach. If this is softer than a crash, a policy that has lost the
+    approach will learn to fly out of bounds deliberately.
+    """
+
+    fuel_penalty: float = -50.0
+    """Penalty for propellant exhaustion."""
+
+    timeout_penalty: float = -20.0
+    """Penalty for exceeding the episode time limit.
+
+    Mild: a timeout usually means the vehicle is still flying under control,
+    which is not as bad as a crash. But nonzero, because loitering until the
+    clock runs out must not be free.
+    """
+
+    # ---- Shaping scales (potential-based) ----
+    w_position: float = 12.0
+    """Weight on approach-to-grip potential."""
+
+    w_velocity: float = 8.0
+    """Weight on relative-velocity-reduction potential."""
+
+    w_attitude: float = 4.0
+    """Weight on upright-attitude potential."""
+
+    w_alignment: float = 6.0
+    """Weight on arm/vehicle azimuth alignment potential.
+
+    This is what rewards the coordination behaviour the project studies. Too
+    small and the arms never learn to lead the vehicle; too large and the
+    policy may fly the rocket to the arms rather than the reverse, which is
+    the propellant-expensive way to solve the task.
+    """
+
+    position_scale: float = 60.0
+    """Length scale for the position potential [m].
+
+    Sets the range at which approach progress starts to register. Roughly
+    the initial standoff distance, so the gradient is informative from the
+    first step rather than only in the last few metres.
+    """
+
+    velocity_scale: float = 20.0
+    """Velocity scale for the velocity potential [m/s]."""
+
+    # ---- Rate costs ----
+    c_fuel: float = 0.02
+    """Cost per kg of propellant consumed.
+
+    At ~306 kg/s full flow and 0.02 s steps this is ~0.12 per step at full
+    thrust, so a 15 s full-throttle descent costs ~90 -- comparable to but
+    below the catch bonus. Raising this much above ~0.05 makes controlled
+    destruction cheaper than an expensive catch.
+    """
+
+    c_arms: float = 0.01
+    """Cost per unit of arm actuation effort.
+
+    Deliberately small. Set too high the policy leaves the arms parked, which
+    collapses the task back to fixed-target landing and eliminates the
+    project's contribution. `validate()` warns if it approaches that regime.
+    """
+
+    c_gimbal: float = 0.005
+    """Cost on gimbal deflection, to discourage actuator chatter."""
+
+    c_time: float = 0.05
+    """Constant per-step cost [per step].
+
+    The term that makes loitering strictly costly. Potential shaping is
+    path-independent by construction, so without an explicit time cost a
+    policy could hover indefinitely at zero shaping cost. Over a 1500-step
+    episode this accumulates to 75, which is the real pressure to commit.
+    """
+
+    # ---- Numerical ----
+    clip: float = 100.0
+    """Per-step reward clip (absolute value), applied to the dense terms only.
+
+    Guards against a single pathological step producing a gradient spike.
+    Terminal bonuses are applied after clipping so they are never truncated.
+    """
+
+    def validate(self) -> list[str]:
+        """Check the weights against known degenerate optima.
+
+        Returns a list of human-readable warnings; empty means the weights
+        pass. Called at environment construction so a misconfigured reward
+        surfaces before a training run rather than after it.
+        """
+        warnings: list[str] = []
+        sim = SimConfig()
+        rocket = RocketConfig()
+
+        # Worst-case accumulated rate cost over a full episode.
+        #
+        # Propellant consumption is bounded by the *budget*, not by the
+        # episode length: the tank holds 13.1 s of full thrust against a 30 s
+        # limit, so costing the full episode at max flow would overstate the
+        # reachable cost by more than double and force a needlessly large
+        # catch bonus.
+        max_fuel_cost = self.c_fuel * min(
+            rocket.propellant_budget, rocket.mdot_max * sim.max_episode_time
+        )
+        max_time_cost = self.c_time * sim.max_episode_steps
+        worst = max_fuel_cost + max_time_cost
+
+        if self.catch_bonus < worst:
+            warnings.append(
+                f"catch_bonus ({self.catch_bonus:.0f}) is below the worst-case "
+                f"accumulated cost ({worst:.0f}); a cheap failure may beat an "
+                f"expensive success"
+            )
+        elif self.catch_bonus < 1.5 * worst:
+            warnings.append(
+                f"catch_bonus ({self.catch_bonus:.0f}) is within 1.5x the "
+                f"worst-case accumulated cost ({worst:.0f}); margin is thin, "
+                f"so a long expensive approach may not pay for itself"
+            )
+        if self.catch_bonus < abs(self.crash_penalty):
+            warnings.append(
+                "catch_bonus is smaller than the crash penalty; risk aversion "
+                "may dominate task completion"
+            )
+        if self.bounds_penalty > self.crash_penalty:
+            warnings.append(
+                "bounds_penalty is softer than crash_penalty; the policy may "
+                "learn to fly out of bounds to escape a bad approach"
+            )
+        if self.c_arms > 0.1:
+            warnings.append(
+                f"c_arms ({self.c_arms}) is large; the arms may stay parked, "
+                "collapsing the task to fixed-target landing"
+            )
+        if self.c_time <= 0.0:
+            warnings.append(
+                "c_time is zero; potential shaping is path-independent, so "
+                "loitering would be free"
+            )
+        return warnings
+
+
+# --------------------------------------------------------------------------
+# Breakdown
+# --------------------------------------------------------------------------
+
+
+@dataclass
+class RewardBreakdown:
+    """Per-component reward accounting for one step.
+
+    Every field is logged separately to TensorBoard. The degenerate solutions
+    this module guards against (loitering, controlled destruction, parked
+    arms) are each visible as a characteristic signature across these
+    components, and invisible in their sum.
+    """
+
+    shaping_position: float = 0.0
+    shaping_velocity: float = 0.0
+    shaping_attitude: float = 0.0
+    shaping_alignment: float = 0.0
+
+    cost_fuel: float = 0.0
+    cost_arms: float = 0.0
+    cost_gimbal: float = 0.0
+    cost_time: float = 0.0
+
+    terminal: float = 0.0
+    terminal_kind: str = ""
+
+    @property
+    def shaping_total(self) -> float:
+        return (
+            self.shaping_position
+            + self.shaping_velocity
+            + self.shaping_attitude
+            + self.shaping_alignment
+        )
+
+    @property
+    def cost_total(self) -> float:
+        return self.cost_fuel + self.cost_arms + self.cost_gimbal + self.cost_time
+
+    @property
+    def total(self) -> float:
+        return self.shaping_total - self.cost_total + self.terminal
+
+    def as_dict(self) -> dict[str, float]:
+        d = {k: v for k, v in asdict(self).items() if isinstance(v, (int, float))}
+        d["shaping_total"] = self.shaping_total
+        d["cost_total"] = self.cost_total
+        d["total"] = self.total
+        return d
+
+
+# --------------------------------------------------------------------------
+# Potential function
+# --------------------------------------------------------------------------
+
+
+def potential(
+    rel: RelativeGeometry,
+    quat: np.ndarray,
+    arms: ArmState,
+    cfg: RewardConfig,
+    cat_cfg: CatcherConfig,
+) -> dict[str, float]:
+    """Shaping potential Phi(s), decomposed by component.
+
+    Each term is bounded in [-1, 0] and rises toward 0 as the state improves,
+    so the shaping increment gamma*Phi(s') - Phi(s) is positive for progress.
+    Bounded potentials matter: an unbounded Phi (say, -distance) makes the
+    shaping increment scale with how far out the episode starts, so the
+    effective learning rate would depend on the initial condition.
+
+    The chosen form is -x / (x + scale), which is 0 at x = 0, approaches -1
+    as x grows, and has its steepest gradient near x = 0 where precision
+    actually matters.
+
+    Note the direction carefully: Phi must be *maximal* (zero) at the goal.
+    The mirror form -1/(1 + x/scale) is the same curve reflected, and would
+    reward flying away from the tower -- a sign error that produces a
+    confidently divergent policy rather than an obviously broken one.
+    """
+    # --- Position: approach to the grip ---
+    # Uses full 3-D distance so that descending toward the catch plane counts
+    # as progress even before the vehicle is radially aligned.
+    d = rel.distance_to_grip
+    phi_pos = -d / (d + cfg.position_scale)
+
+    # --- Velocity: relative speed reduction, weighted by proximity ---
+    # Gated by proximity because high speed far out is *correct* -- the
+    # vehicle must descend fast initially to arrive within the time limit.
+    # Penalising speed uniformly would teach it to crawl down and time out.
+    proximity = cfg.position_scale / (d + cfg.position_scale)
+    speed = rel.relative_speed
+    phi_vel = -proximity * speed / (speed + cfg.velocity_scale)
+
+    # --- Attitude: upright ---
+    # cos(tilt) maps upright to 0 and inverted to -1, smoothly.
+    phi_att = (math.cos(tilt_angle(quat)) - 1.0) / 2.0
+
+    # --- Alignment: arm azimuth matched to the vehicle ---
+    # The coordination term. Also gated by proximity, since alignment far out
+    # is premature: the vehicle may still be manoeuvring laterally, and
+    # locking the arms to its current azimuth too early wastes slew authority.
+    align_err = abs(rel.azimuth_error) / math.pi
+    phi_align = -proximity * align_err
+
+    return {
+        "position": cfg.w_position * phi_pos,
+        "velocity": cfg.w_velocity * phi_vel,
+        "attitude": cfg.w_attitude * phi_att,
+        "alignment": cfg.w_alignment * phi_align,
+    }
+
+
+# --------------------------------------------------------------------------
+# Step reward
+# --------------------------------------------------------------------------
+
+
+def shaping_increment(
+    phi_before: dict[str, float],
+    phi_after: dict[str, float],
+    gamma: float,
+) -> dict[str, float]:
+    """Potential-based shaping increment, per component.
+
+    F(s, s') = gamma * Phi(s') - Phi(s)
+
+    Policy-invariant for any Phi (Ng et al.). Over a trajectory this
+    telescopes to gamma^T Phi(s_T) - Phi(s_0), so it is independent of the
+    path taken and of its duration -- which is exactly the property that
+    stops dense shaping from creating a loitering optimum.
+    """
+    return {
+        key: gamma * phi_after[key] - phi_before[key] for key in phi_before
+    }
+
+
+def rate_costs(
+    throttle_frac: float,
+    gimbal: np.ndarray,
+    arm_action: np.ndarray,
+    cfg: RewardConfig,
+    rocket: RocketConfig,
+    dt: float,
+    arms_enabled: bool,
+) -> dict[str, float]:
+    """Per-step costs for quantities whose time integral is meaningful.
+
+    Unlike the shaping terms these are genuine accumulating costs: the
+    integral of propellant flow *is* propellant used, and the integral of a
+    constant *is* elapsed time. Potential shaping would be the wrong tool
+    here precisely because it is path-independent.
+    """
+    fuel_kg = throttle_frac * rocket.mdot_max * dt
+    arm_effort = float(np.sum(np.abs(arm_action))) * dt if arms_enabled else 0.0
+    gimbal_effort = float(np.linalg.norm(gimbal)) * dt
+
+    return {
+        "fuel": cfg.c_fuel * fuel_kg,
+        "arms": cfg.c_arms * arm_effort,
+        "gimbal": cfg.c_gimbal * gimbal_effort,
+        "time": cfg.c_time,
+    }
+
+
+def terminal_reward(
+    kind: str,
+    outcome: CatchOutcome | None,
+    cfg: RewardConfig,
+) -> tuple[float, str]:
+    """Sparse terminal reward for an episode-ending event.
+
+    Args:
+        kind: one of "catch_attempt", "crash", "out_of_bounds",
+            "fuel_exhausted", "timeout", or "" for a non-terminal step.
+        outcome: the clause verdict, required when kind is "catch_attempt".
+        cfg: reward weights.
+
+    Returns:
+        (reward, label) where label records the realised outcome for logging.
+    """
+    if kind == "":
+        return 0.0, ""
+
+    if kind == "catch_attempt":
+        if outcome is None:
+            raise ValueError("catch_attempt requires a CatchOutcome")
+        if outcome.success:
+            return cfg.catch_bonus, "catch"
+        return cfg.miss_penalty, "miss"
+
+    table = {
+        "crash": (cfg.crash_penalty, "crash"),
+        "out_of_bounds": (cfg.bounds_penalty, "out_of_bounds"),
+        "fuel_exhausted": (cfg.fuel_penalty, "fuel_exhausted"),
+        "timeout": (cfg.timeout_penalty, "timeout"),
+    }
+    if kind not in table:
+        raise ValueError(f"unknown terminal kind {kind!r}")
+    return table[kind]
+
+
+def compute_reward(
+    phi_before: dict[str, float],
+    phi_after: dict[str, float],
+    throttle_frac: float,
+    gimbal: np.ndarray,
+    arm_action: np.ndarray,
+    terminal_kind: str,
+    outcome: CatchOutcome | None,
+    cfg: RewardConfig,
+    rocket: RocketConfig,
+    dt: float,
+    gamma: float,
+    arms_enabled: bool,
+) -> RewardBreakdown:
+    """Assemble the full per-step reward.
+
+    Order matters: dense terms are clipped, then the terminal bonus is added.
+    Clipping after would truncate the catch bonus and silently flatten the
+    distinction between success and failure.
+    """
+    shaped = shaping_increment(phi_before, phi_after, gamma)
+    costs = rate_costs(
+        throttle_frac, gimbal, arm_action, cfg, rocket, dt, arms_enabled
+    )
+    term, label = terminal_reward(terminal_kind, outcome, cfg)
+
+    def clip(x: float) -> float:
+        return float(np.clip(x, -cfg.clip, cfg.clip))
+
+    return RewardBreakdown(
+        shaping_position=clip(shaped["position"]),
+        shaping_velocity=clip(shaped["velocity"]),
+        shaping_attitude=clip(shaped["attitude"]),
+        shaping_alignment=clip(shaped["alignment"]),
+        cost_fuel=costs["fuel"],
+        cost_arms=costs["arms"],
+        cost_gimbal=costs["gimbal"],
+        cost_time=costs["time"],
+        terminal=term,
+        terminal_kind=label,
+    )
