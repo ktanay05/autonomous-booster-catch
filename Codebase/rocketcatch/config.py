@@ -516,6 +516,21 @@ class AeroConfig:
     cd_transverse: float = 1.2
     """Drag coefficient broadside [-]."""
 
+    cp_offset_fraction: float = 0.08
+    """Centre-of-pressure offset above the centre of mass, as a fraction of
+    body length [-].
+
+    A real booster's centre of mass sits *below* its centre of pressure,
+    because the engines are heavy and at the base. That makes the vehicle
+    aerodynamically unstable in this flight regime: a small tilt generates a
+    moment that increases the tilt, and the controller must actively counter
+    it rather than relying on the airframe to weathercock upright.
+
+    Set to zero to recover a neutrally stable vehicle. Non-zero by default
+    because omitting it would make the task easier than reality in a way
+    that flatters the result. At 8% of a 41.2 m body this is a 3.3 m arm.
+    """
+
     @property
     def area_axial(self) -> float:
         """Reference area for axial flow [m^2] (base cross-section)."""
