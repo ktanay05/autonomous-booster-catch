@@ -166,6 +166,37 @@ class RewardConfig:
     velocity_scale: float = 20.0
     """Velocity scale for the velocity potential [m/s]."""
 
+    # ---- Descent envelope ----
+    w_envelope: float = 10.0
+    """Weight on descent-envelope adherence.
+
+    Large, because this term carries the burn-timing signal. Without it the
+    policy knows it should be slow at the catch plane but has nothing telling
+    it when to start decelerating, which is the hardest part of the task.
+    """
+
+    envelope_decel: float = 9.0
+    """Effective deceleration defining the descent envelope [m/s^2].
+
+    Roughly half of the ~18.4 m/s^2 peak, so the profile is flyable with
+    authority in reserve. At the full peak the envelope would be exactly
+    critical and any disturbance unrecoverable.
+    """
+
+    envelope_v_max: float = 60.0
+    """Envelope ceiling [m/s]: no penalty for high speed at high altitude."""
+
+    envelope_v_touchdown: float = 1.5
+    """Envelope floor at the catch plane [m/s].
+
+    Nonzero so the vehicle keeps closing the final metre instead of
+    asymptotically hovering just above the plane. Set below the 2 m/s
+    terminal tolerance so flying the envelope exactly yields a valid catch.
+    """
+
+    envelope_scale: float = 10.0
+    """Error scale for the envelope potential [m/s]."""
+
     # ---- Rate costs ----
     c_fuel: float = 0.02
     """Cost per kg of propellant consumed.
@@ -280,6 +311,7 @@ class RewardBreakdown:
 
     shaping_position: float = 0.0
     shaping_velocity: float = 0.0
+    shaping_envelope: float = 0.0
     shaping_attitude: float = 0.0
     shaping_alignment: float = 0.0
 
@@ -296,6 +328,7 @@ class RewardBreakdown:
         return (
             self.shaping_position
             + self.shaping_velocity
+            + self.shaping_envelope
             + self.shaping_attitude
             + self.shaping_alignment
         )
@@ -359,6 +392,36 @@ def potential(
     speed = rel.relative_speed
     phi_vel = -proximity * speed / (speed + cfg.velocity_scale)
 
+    # --- Envelope: adherence to a feasible descent speed profile ---
+    # Proximity gating alone says "slow down near the target" but not *how*
+    # slow, so it gives no guidance on when to start the burn. The envelope
+    # does: it names the descent speed the vehicle should hold at the current
+    # altitude, derived from the altitude needed to arrest that speed.
+    #
+    #     v_target(h) = min(v_max, sqrt(2 * a_eff * h) + v_touchdown)
+    #
+    # which is the hoverslam profile. a_eff is a *fraction* of peak
+    # deceleration, so the profile is flyable with authority in reserve; at
+    # full a_max the envelope would be exactly critical and any disturbance
+    # unrecoverable. The constant offset keeps the target nonzero at h = 0 so
+    # the vehicle still closes the last metre instead of asymptotically
+    # hovering above the plane.
+    #
+    # Borrowed in structure from jiupinjia/rocket-recycling, whose 2-D lander
+    # uses the same descending-envelope idea.
+    h = max(0.0, rel.height_error)
+    v_target = min(
+        cfg.envelope_v_max,
+        math.sqrt(2.0 * cfg.envelope_decel * h) + cfg.envelope_v_touchdown,
+    )
+    # One-sided: the envelope is a speed *limit*, not a setpoint. Only
+    # descending faster than it is penalised. Using abs() here would punish a
+    # cautious descent equally and push the policy to dive at the ceiling,
+    # which is the opposite of the intended behaviour -- and since the term
+    # is proximity-ungated it would dominate the early descent.
+    v_excess = max(0.0, (-rel.vertical_velocity) - v_target)
+    phi_env = -v_excess / (v_excess + cfg.envelope_scale)
+
     # --- Attitude: upright ---
     # cos(tilt) maps upright to 0 and inverted to -1, smoothly.
     phi_att = (math.cos(tilt_angle(quat)) - 1.0) / 2.0
@@ -373,6 +436,7 @@ def potential(
     return {
         "position": cfg.w_position * phi_pos,
         "velocity": cfg.w_velocity * phi_vel,
+        "envelope": cfg.w_envelope * phi_env,
         "attitude": cfg.w_attitude * phi_att,
         "alignment": cfg.w_alignment * phi_align,
     }
@@ -499,6 +563,7 @@ def compute_reward(
     return RewardBreakdown(
         shaping_position=clip(shaped["position"]),
         shaping_velocity=clip(shaped["velocity"]),
+        shaping_envelope=clip(shaped["envelope"]),
         shaping_attitude=clip(shaped["attitude"]),
         shaping_alignment=clip(shaped["alignment"]),
         cost_fuel=costs["fuel"],

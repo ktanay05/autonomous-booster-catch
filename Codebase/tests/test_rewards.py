@@ -389,10 +389,10 @@ class TestComputeReward:
     def test_dense_terms_are_clipped(self):
         """A pathological jump must not produce a gradient spike."""
         b = self._call(
-            phi_before={"position": -1e6, "velocity": 0.0, "attitude": 0.0,
-                        "alignment": 0.0},
-            phi_after={"position": 1e6, "velocity": 0.0, "attitude": 0.0,
-                       "alignment": 0.0},
+            phi_before={"position": -1e6, "velocity": 0.0, "envelope": 0.0,
+                        "attitude": 0.0, "alignment": 0.0},
+            phi_after={"position": 1e6, "velocity": 0.0, "envelope": 0.0,
+                       "attitude": 0.0, "alignment": 0.0},
         )
         assert abs(b.shaping_position) <= CFG.clip
 
@@ -410,3 +410,80 @@ class TestComputeReward:
             phi_after=phi_at([30.0, 0.0, 140.0], [0, 0, 10]),
         )
         assert b.shaping_total < 0
+
+
+class TestDescentEnvelope:
+    """The envelope carries the burn-timing signal.
+
+    v_target(h) = min(v_max, sqrt(2*a_eff*h) + v_touchdown) is the hoverslam
+    profile: the fastest descent from which the vehicle can still stop. It is
+    a speed *limit*, not a setpoint, and these tests pin that down -- treating
+    it as a setpoint would push the policy to dive at the ceiling.
+    """
+
+    def _env(self, height, vz):
+        arms = arms_at()
+        pos = [10.0, 0.0, CAT.catch_altitude + height]
+        return phi_at(pos, [0.0, 0.0, vz], arms=arms)["envelope"]
+
+    def test_no_penalty_below_the_envelope(self):
+        """A cautious descent is free, at every altitude.
+
+        The bug this guards: penalising |v - v_target| makes descending
+        slower than necessary just as costly as descending too fast.
+        """
+        for h in (10.0, 50.0, 100.0, 200.0):
+            v_limit = min(
+                CFG.envelope_v_max,
+                math.sqrt(2 * CFG.envelope_decel * h) + CFG.envelope_v_touchdown,
+            )
+            for frac in (0.0, 0.3, 0.7, 0.99):
+                assert self._env(h, -frac * v_limit) == pytest.approx(0.0, abs=1e-12)
+
+    def test_penalty_grows_with_excess_speed(self):
+        h = 100.0
+        prev = 0.0
+        for v in (50.0, 60.0, 80.0, 120.0):
+            cur = self._env(h, -v)
+            assert cur < prev or cur == pytest.approx(prev)
+            prev = cur
+
+    def test_envelope_tightens_as_it_descends(self):
+        """The same speed becomes progressively less acceptable lower down."""
+        v = 30.0
+        penalties = [self._env(h, -v) for h in (200.0, 100.0, 40.0, 10.0)]
+        assert penalties == sorted(penalties, reverse=True)
+        assert penalties[-1] < penalties[0]
+
+    def test_envelope_profile_is_physically_arrestable(self):
+        """Flying the envelope must leave enough altitude to stop.
+
+        If the envelope exceeded what peak thrust can arrest, the shaping
+        would be guiding the vehicle onto an unflyable trajectory.
+        """
+        from rocketcatch.geometry import stopping_distance
+
+        for h in (20.0, 50.0, 100.0, 150.0, 200.0):
+            v = min(
+                CFG.envelope_v_max,
+                math.sqrt(2 * CFG.envelope_decel * h) + CFG.envelope_v_touchdown,
+            )
+            assert stopping_distance(v, ROCKET.max_decel) <= h + 1e-6, (
+                f"envelope at h={h} commands {v:.1f} m/s, needing "
+                f"{stopping_distance(v, ROCKET.max_decel):.1f} m to arrest"
+            )
+
+    def test_envelope_floor_satisfies_terminal_tolerance(self):
+        """Flying the envelope exactly must yield a valid catch.
+
+        The floor has to sit below the 2 m/s terminal bound, or the guidance
+        signal and the success criterion disagree and the policy is being
+        shaped toward a state the environment then rejects.
+        """
+        from rocketcatch.config import CatchConditions
+
+        assert CFG.envelope_v_touchdown < CatchConditions().max_vertical_speed
+
+    def test_envelope_reserves_control_authority(self):
+        """a_eff must be well under peak, or the profile is critical."""
+        assert CFG.envelope_decel < 0.75 * ROCKET.max_decel
