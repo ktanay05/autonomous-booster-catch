@@ -175,23 +175,27 @@ class RewardConfig:
     it when to start decelerating, which is the hardest part of the task.
     """
 
-    envelope_decel: float = 9.0
+    envelope_decel: float = 6.0
     """Effective deceleration defining the descent envelope [m/s^2].
 
-    Roughly half of the ~18.4 m/s^2 peak, so the profile is flyable with
-    authority in reserve. At the full peak the envelope would be exactly
-    critical and any disturbance unrecoverable.
+    About a third of the ~18.4 m/s^2 peak, so the profile is flyable with
+    substantial authority in reserve. At the full peak the envelope would be
+    exactly critical and any disturbance unrecoverable; at a third, the
+    controller can both track the envelope and reject disturbances, which a
+    hand-written PD cascade confirmed it needs.
     """
 
     envelope_v_max: float = 60.0
     """Envelope ceiling [m/s]: no penalty for high speed at high altitude."""
 
-    envelope_v_touchdown: float = 1.5
-    """Envelope floor at the catch plane [m/s].
+    envelope_v_touchdown: float = 1.0
+    """Envelope speed at the catch plane [m/s].
 
     Nonzero so the vehicle keeps closing the final metre instead of
-    asymptotically hovering just above the plane. Set below the 2 m/s
-    terminal tolerance so flying the envelope exactly yields a valid catch.
+    asymptotically hovering just above the plane. Set at half the 2 m/s
+    terminal tolerance, which leaves margin for the discrete control step:
+    the vehicle advances v*dt per step, so it can overshoot the plane
+    slightly faster than the profile nominally permits.
     """
 
     envelope_scale: float = 10.0
@@ -398,21 +402,31 @@ def potential(
     # does: it names the descent speed the vehicle should hold at the current
     # altitude, derived from the altitude needed to arrest that speed.
     #
-    #     v_target(h) = min(v_max, sqrt(2 * a_eff * h) + v_touchdown)
+    #     v_limit(h) = min(v_max, sqrt(v_td^2 + 2 * a_eff * h))
     #
-    # which is the hoverslam profile. a_eff is a *fraction* of peak
-    # deceleration, so the profile is flyable with authority in reserve; at
-    # full a_max the envelope would be exactly critical and any disturbance
-    # unrecoverable. The constant offset keeps the target nonzero at h = 0 so
-    # the vehicle still closes the last metre instead of asymptotically
-    # hovering above the plane.
+    # This is the exact constant-deceleration arrest profile terminating at
+    # v_td. The form matters: an earlier version used
+    # sqrt(2*a*h) + v_td, which looks equivalent but is not -- it only drops
+    # below the 2 m/s terminal tolerance at h = 1.4 cm, while a vehicle doing
+    # 4 m/s covers 8 cm per control step. The shaping therefore guided toward
+    # an arrival the terminal condition would reject, and a hand-written
+    # controller tracking it bottomed out at 3.65 m/s and could never catch.
+    # The sqrt(v_td^2 + 2ah) form reaches exactly v_td at h = 0, so it is
+    # terminal-compliant by construction at every altitude including the
+    # final control step.
+    #
+    # a_eff is a *fraction* of peak deceleration, so the profile is flyable
+    # with authority in reserve; at full a_max the envelope would be exactly
+    # critical and any disturbance unrecoverable.
     #
     # Borrowed in structure from jiupinjia/rocket-recycling, whose 2-D lander
     # uses the same descending-envelope idea.
     h = max(0.0, rel.height_error)
     v_target = min(
         cfg.envelope_v_max,
-        math.sqrt(2.0 * cfg.envelope_decel * h) + cfg.envelope_v_touchdown,
+        math.sqrt(
+            cfg.envelope_v_touchdown**2 + 2.0 * cfg.envelope_decel * h
+        ),
     )
     # One-sided: the envelope is a speed *limit*, not a setpoint. Only
     # descending faster than it is penalised. Using abs() here would punish a

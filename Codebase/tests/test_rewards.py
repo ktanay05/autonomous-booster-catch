@@ -435,7 +435,7 @@ class TestDescentEnvelope:
         for h in (10.0, 50.0, 100.0, 200.0):
             v_limit = min(
                 CFG.envelope_v_max,
-                math.sqrt(2 * CFG.envelope_decel * h) + CFG.envelope_v_touchdown,
+                math.sqrt(CFG.envelope_v_touchdown**2 + 2 * CFG.envelope_decel * h),
             )
             for frac in (0.0, 0.3, 0.7, 0.99):
                 assert self._env(h, -frac * v_limit) == pytest.approx(0.0, abs=1e-12)
@@ -466,7 +466,7 @@ class TestDescentEnvelope:
         for h in (20.0, 50.0, 100.0, 150.0, 200.0):
             v = min(
                 CFG.envelope_v_max,
-                math.sqrt(2 * CFG.envelope_decel * h) + CFG.envelope_v_touchdown,
+                math.sqrt(CFG.envelope_v_touchdown**2 + 2 * CFG.envelope_decel * h),
             )
             assert stopping_distance(v, ROCKET.max_decel) <= h + 1e-6, (
                 f"envelope at h={h} commands {v:.1f} m/s, needing "
@@ -487,3 +487,60 @@ class TestDescentEnvelope:
     def test_envelope_reserves_control_authority(self):
         """a_eff must be well under peak, or the profile is critical."""
         assert CFG.envelope_decel < 0.75 * ROCKET.max_decel
+
+
+class TestEnvelopeTerminalCompliance:
+    """The envelope must guide to an arrival the terminal condition accepts.
+
+    This is the regression test for a real design fault. The envelope was
+    originally sqrt(2*a*h) + v_td, which looks like the same curve but only
+    drops below the 2 m/s terminal tolerance at h = 1.4 cm -- while a vehicle
+    descending at 4 m/s covers 8 cm per control step. So the shaping guided
+    toward a state the terminal condition then rejected, and a hand-written
+    PD cascade tracking the envelope bottomed out at 3.65 m/s and could never
+    catch, across every seed.
+
+    The correct form, sqrt(v_td^2 + 2*a*h), is the exact constant-deceleration
+    arrest profile terminating at v_td, so it reaches the tolerance at h = 0
+    by construction.
+    """
+
+    def _v_limit(self, h):
+        return min(
+            CFG.envelope_v_max,
+            math.sqrt(CFG.envelope_v_touchdown**2 + 2 * CFG.envelope_decel * h),
+        )
+
+    def test_envelope_reaches_tolerance_at_the_plane(self):
+        from rocketcatch.config import CatchConditions
+
+        assert self._v_limit(0.0) <= CatchConditions().max_vertical_speed
+
+    def test_final_control_step_is_compliant(self):
+        """The discrete step must not carry the vehicle in over tolerance.
+
+        The vehicle advances v*dt in the last step, so the envelope speed at
+        that altitude -- not at h = 0 -- is what it actually arrives with.
+        """
+        from rocketcatch.config import CatchConditions, SimConfig
+
+        tol = CatchConditions().max_vertical_speed
+        dt = SimConfig().control_dt
+        h_last = self._v_limit(0.0) * dt
+        assert self._v_limit(h_last) <= tol, (
+            f"envelope permits {self._v_limit(h_last):.2f} m/s one step out "
+            f"(h={h_last:.3f} m), above the {tol} m/s tolerance"
+        )
+
+    def test_tolerance_reachable_from_every_altitude(self):
+        """From anywhere on the envelope, the vehicle can still make tolerance."""
+        from rocketcatch.config import CatchConditions
+
+        tol = CatchConditions().max_vertical_speed
+        for h in (0.1, 0.5, 1.0, 2.0, 5.0, 20.0, 100.0, 200.0):
+            v = self._v_limit(h)
+            need = max(0.0, (v * v - tol * tol) / (2 * ROCKET.max_decel))
+            assert need <= h + 1e-9, (
+                f"at h={h} the envelope commands {v:.2f} m/s, needing "
+                f"{need:.3f} m to reach tolerance"
+            )
