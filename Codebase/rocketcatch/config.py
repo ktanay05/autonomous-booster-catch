@@ -771,12 +771,19 @@ class TaskConfig:
 
 
 def stage_hover() -> TaskConfig:
-    """Stage 1: attitude stabilisation and controlled descent.
+    """Stage 1: attitude stabilisation and controlled vertical descent.
 
-    Arms frozen, fuel unlimited, starting low and slow with the vehicle
-    nearly upright. The policy only needs to learn to hold attitude and
-    arrest its descent. Terminal tolerances are loose.
+    The vehicle starts almost directly above the frozen arms, so the only
+    thing it has to learn is to hold attitude and arrest its descent onto
+    the catch plane. Terminal tolerances are loose.
+
+    The initial radius must bracket the frozen arm radius. An earlier
+    version started the vehicle at r = 0-5 m while the arms sat frozen at
+    mid-travel r = 10 m, so it had to fly 5-10 m outward while descending --
+    a lateral translation task wearing a hover task's name, and the policy
+    could not satisfy the radial clause at all.
     """
+    arm_r = 0.5 * (CatcherConfig().r_min + CatcherConfig().r_max)
     return TaskConfig(
         name="stage1_hover",
         arms_enabled=False,
@@ -785,12 +792,18 @@ def stage_hover() -> TaskConfig:
         fuel_limited=True,
         init=InitialConditions(
             altitude_range=(130.0, 170.0),
-            radial_range=(0.0, 5.0),
+            # Centred on the frozen arm radius, so this is genuinely a
+            # vertical-descent task.
+            radial_range=(arm_r - 3.0, arm_r + 3.0),
             descent_speed_range=(5.0, 15.0),
             lateral_speed_range=(0.0, 2.0),
             tilt_range=(0.0, 3.0 * DEG),
             angular_rate_range=(0.0, 1.0 * DEG),
+            # Arms frozen at zero yaw, and the vehicle starts at a matching
+            # azimuth, so the azimuth clause is satisfiable from the start.
+            azimuth_range=(-10.0 * DEG, 10.0 * DEG),
             arm_yaw_range=(0.0, 0.0),
+            arm_radius_init=arm_r,
         ),
         catch=CatchConditions(
             max_vertical_speed=4.0,
@@ -818,12 +831,16 @@ def stage_fixed_azimuth() -> TaskConfig:
         fuel_limited=True,
         init=InitialConditions(
             altitude_range=(220.0, 300.0),
-            radial_range=(10.0, 30.0),
+            # Spans the annulus so the vehicle must choose a radius, but
+            # starts within reach of the frozen arms at mid-travel.
+            radial_range=(5.0, 20.0),
             descent_speed_range=(20.0, 35.0),
             lateral_speed_range=(0.0, 5.0),
             tilt_range=(0.0, 5.0 * DEG),
             angular_rate_range=(0.0, 2.0 * DEG),
+            azimuth_range=(-30.0 * DEG, 30.0 * DEG),
             arm_yaw_range=(0.0, 0.0),
+            arm_radius_init=0.5 * (CatcherConfig().r_min + CatcherConfig().r_max),
         ),
         catch=CatchConditions(
             max_vertical_speed=3.0,
