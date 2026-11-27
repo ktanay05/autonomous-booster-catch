@@ -222,13 +222,19 @@ class RewardConfig:
     c_gimbal: float = 0.005
     """Cost on gimbal deflection, to discourage actuator chatter."""
 
-    c_time: float = 0.05
+    c_time: float = 0.02
     """Constant per-step cost [per step].
 
-    The term that makes loitering strictly costly. Potential shaping is
-    path-independent by construction, so without an explicit time cost a
-    policy could hover indefinitely at zero shaping cost. Over a 1500-step
-    episode this accumulates to 75, which is the real pressure to commit.
+    Potential shaping is path-independent by construction, so some explicit
+    cost must make loitering unprofitable. With the episode time limit
+    removed, the propellant cost is the primary such pressure -- the engine
+    cannot hover below its 40% throttle floor, so station-keeping burns fuel
+    at >=122 kg/s. This term supplements that, discouraging a slow descent
+    that is fuel-cheap but wastes the clock.
+
+    Reduced from 0.05 now that episodes can run longer: at 0.05 a 49 s
+    maximum-length episode would accrue 123 of cost, approaching the catch
+    bonus and making a quick failure competitive with a patient success.
     """
 
     # ---- Numerical ----
@@ -293,7 +299,18 @@ class RewardConfig:
         if self.c_time <= 0.0:
             warnings.append(
                 "c_time is zero; potential shaping is path-independent, so "
-                "loitering would be free"
+                "loitering would carry no explicit cost"
+            )
+
+        # Fuel is now the task's only resource constraint, so the budget must
+        # comfortably exceed a nominal descent or fuel exhaustion becomes the
+        # dominant early-training failure and starves the catch signal.
+        nominal_fuel = 1400.0  # ~200 m envelope-tracking descent
+        if rocket.propellant_budget < 2.0 * nominal_fuel:
+            warnings.append(
+                f"propellant_budget ({rocket.propellant_budget:.0f} kg) is "
+                f"under 2x a nominal descent (~{nominal_fuel:.0f} kg); fuel "
+                f"exhaustion may dominate early training"
             )
         return warnings
 

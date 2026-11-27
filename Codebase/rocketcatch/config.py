@@ -149,11 +149,24 @@ class RocketConfig:
     transverse matters.
     """
 
-    propellant_budget: float = 4_000.0
+    propellant_budget: float = 6_000.0
     """Propellant available for the terminal phase [kg].
 
     Consumption is integrated as mdot = T / (Isp * g0), and exhausting the
     budget terminates the episode. Decoupled from vehicle mass (see `mass`).
+
+    This is the task's *only* resource constraint: there is no separate
+    episode time limit (see SimConfig.max_episode_time). Fuel subsumes time
+    here because the engine cannot shut off and its 40% throttle floor
+    exceeds the 34.8% needed to hover, so the vehicle cannot loiter without
+    burning propellant.
+
+    Sized deliberately loose. A nominal envelope-tracking descent from 200 m
+    costs ~1370 kg (8.0 s at 56% throttle), so 6000 kg is ~4.4x margin, or
+    49 s of flight at minimum throttle. A tight budget would make fuel
+    exhaustion the dominant failure mode during early training and starve the
+    policy of the catch-reward signal it needs to learn anything at all.
+    Tighten it later for a fuel-efficiency study, once catches are reliable.
     """
 
     isp: float = 282.0
@@ -449,8 +462,20 @@ class SimConfig:
     frame_skip: int = 10
     """Physics steps per control step, giving a 50 Hz control rate."""
 
-    max_episode_time: float = 30.0
-    """Episode time limit [s]."""
+    max_episode_time: float = 90.0
+    """Hard episode cap [s].
+
+    NOT the task's time constraint -- that role belongs to the propellant
+    budget (see RocketConfig.propellant_budget). This is a safety bound to
+    stop a pathological trajectory looping forever, set far above any
+    reachable episode: 6000 kg of propellant lasts 49 s even at minimum
+    throttle, so a well-behaved episode can never reach 90 s and the cap is
+    effectively invisible to the policy.
+
+    It cannot simply be removed. Without it a vehicle that climbs out of the
+    altitude bound's reach, or settles into a trajectory that never crosses
+    the catch plane, would run until the rollout buffer fills.
+    """
 
     world_radius: float = 400.0
     """Horizontal boundary [m]; leaving it terminates the episode."""
@@ -618,7 +643,9 @@ def stage_hover() -> TaskConfig:
     return TaskConfig(
         name="stage1_hover",
         arms_enabled=False,
-        fuel_limited=False,
+        # Fuel-limited even here: with no episode time limit, fuel is the
+        # only thing bounding an episode that never reaches the catch plane.
+        fuel_limited=True,
         init=InitialConditions(
             altitude_range=(120.0, 160.0),
             radial_range=(0.0, 5.0),
@@ -651,7 +678,7 @@ def stage_fixed_azimuth() -> TaskConfig:
     return TaskConfig(
         name="stage2_fixed_azimuth",
         arms_enabled=False,
-        fuel_limited=False,
+        fuel_limited=True,
         init=InitialConditions(
             altitude_range=(180.0, 240.0),
             radial_range=(10.0, 30.0),

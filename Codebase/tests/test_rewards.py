@@ -60,7 +60,12 @@ class TestWeightValidation:
         assert any("below the worst-case" in m for m in w)
 
     def test_thin_margin_flagged(self):
-        w = RewardConfig(catch_bonus=180.0).validate()
+        """Flag a bonus that only barely clears the accumulable cost."""
+        worst = (
+            RewardConfig().c_fuel * ROCKET.propellant_budget
+            + RewardConfig().c_time * SIM.max_episode_steps
+        )
+        w = RewardConfig(catch_bonus=1.2 * worst).validate()
         assert any("margin is thin" in m for m in w)
 
     def test_soft_bounds_penalty_flagged(self):
@@ -76,7 +81,7 @@ class TestWeightValidation:
     def test_zero_time_cost_flagged(self):
         """Without a time cost, path-independent shaping makes hovering free."""
         w = RewardConfig(c_time=0.0).validate()
-        assert any("loitering would be free" in m for m in w)
+        assert any("no explicit cost" in m for m in w)
 
 
 class TestPotentialShape:
@@ -235,9 +240,13 @@ class TestPolicyInvariance:
         """
         state = ([12.0, 0.0, 70.0], [0.0, 0.0, 0.0])
         inc = sum(shaping_increment(phi_at(*state), phi_at(*state), GAMMA).values())
-        assert abs(inc) < CFG.c_time, (
-            f"idle shaping drift {inc:.4f} exceeds time cost {CFG.c_time}; "
-            "hovering would be profitable"
+        # Compared against the full per-step cost of loitering, which is
+        # dominated by propellant: the engine cannot throttle below 40%, so
+        # station-keeping burns ~122 kg/s whether the policy wants to or not.
+        idle_cost = CFG.c_time + CFG.c_fuel * ROCKET.min_throttle * ROCKET.mdot_max * DT
+        assert abs(inc) < idle_cost, (
+            f"idle shaping drift {inc:.4f} exceeds the {idle_cost:.4f} "
+            "per-step cost of loitering; hovering would be profitable"
         )
 
 
@@ -262,9 +271,18 @@ class TestRateCosts:
             c = rate_costs(frac, np.zeros(2), np.zeros(3), CFG, ROCKET, DT, True)
             assert c["time"] == CFG.c_time
 
-    def test_episode_time_cost_matches_design(self):
+    def test_time_cost_stays_below_catch_bonus(self):
+        """The clock must never outweigh succeeding.
+
+        With no episode time limit the cap is long (90 s), so a per-step cost
+        that was fine for a 30 s episode can now accumulate past the catch
+        bonus and make a quick failure beat a patient success.
+        """
         total = CFG.c_time * SIM.max_episode_steps
-        assert total == pytest.approx(75.0, rel=1e-6)
+        assert total < 0.5 * CFG.catch_bonus, (
+            f"max accrued time cost {total:.0f} is more than half the "
+            f"{CFG.catch_bonus:.0f} catch bonus"
+        )
 
     def test_arm_cost_zero_when_arms_frozen(self):
         """Frozen-arm stages must not be charged for arm effort."""

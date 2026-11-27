@@ -298,3 +298,97 @@ decoupled two-policy ablation is a config flag, not a rewrite.
 - Sensitivity of success rate to each noise channel independently
 - Stage 5 (randomized retraining) vs. stage 3 (deterministic) evaluated under
   noise — the project's headline robustness comparison
+
+---
+
+## Running training
+
+Measured throughput: **~12,000 steps/s** at `--n-envs 24` on an RTX 4000 Ada,
+so 5M steps takes roughly 7 minutes. The whole curriculum runs in well under
+an hour.
+
+```bash
+conda activate csce642
+cd "<repo>/Codebase"
+```
+
+### Curriculum sequence
+
+Each stage warm-starts from the previous one via `--init-from`. Run them in
+order; policy transfer between stages is what makes the final task learnable.
+
+```bash
+# Stage 1 — attitude hold and controlled descent (arms frozen, loose tolerances)
+python scripts/train.py --stage stage1_hover --steps 3000000 --n-envs 24
+
+# Stage 2 — precision approach to a stationary catcher
+python scripts/train.py --stage stage2_fixed_azimuth --steps 5000000 --n-envs 24 \
+    --init-from runs/stage1_hover_s0/final_model.zip
+
+# Stage 3 — the full task: arms live, full dispersion, fuel limited
+python scripts/train.py --stage stage3_full_catch --steps 10000000 --n-envs 24 \
+    --init-from runs/stage2_fixed_azimuth_s0/final_model.zip
+```
+
+### Monitoring
+
+```bash
+tensorboard --logdir runs/
+```
+
+Watch `outcome/success_rate` first. If it stays flat, the diagnostic is
+`clause_fail/*` — it says *which* terminal condition is failing, and the
+remedies differ:
+
+| Dominant failure | Meaning | Likely remedy |
+|---|---|---|
+| `vertical_speed` | arriving too fast | raise `w_envelope`, lower `envelope_decel` |
+| `tilt` / `angular_rate` | attitude not settled | raise `w_attitude`; check `cp_offset_fraction` |
+| `radial` / `azimuth` | missing the annulus | raise `w_position` / `w_alignment` |
+| `grip` | arms not closed in time | widen the grip schedule window |
+
+Also watch `reward/*`: the degenerate solutions are visible only as a
+signature across components, never in the scalar return. Parked arms show as
+`reward/shaping_alignment` flat at zero; loitering as a large negative
+`reward/cost_time` with no progress in `reward/shaping_position`.
+
+### Evaluation
+
+```bash
+# Success rate with a Wilson 95% confidence interval, plus failure breakdown
+python scripts/evaluate.py --model runs/stage3_full_catch_s0/final_model.zip \
+    --episodes 1000 --out analysis/results/stage3.json
+```
+
+### Multiple seeds
+
+Reported results need dispersion across seeds, not a single best run:
+
+```bash
+for s in 0 1 2; do
+  python scripts/train.py --stage stage3_full_catch --steps 10000000 \
+      --n-envs 24 --seed $s --init-from runs/stage2_fixed_azimuth_s0/final_model.zip
+done
+```
+
+### Hyperparameters
+
+Defaults match where the two reference rocket-landing codebases converge
+independently (lr 3e-4, GAE λ 0.95, clip 0.2, 4 epochs), with two deliberate
+deviations:
+
+- **`--gamma 0.995`** rather than 0.99. At 50 Hz an episode is hundreds of
+  steps, and 0.99 gives an effective horizon of ~2 s — shorter than the
+  descent itself, so early decisions would carry almost no credit for the
+  terminal outcome.
+- **`--n-steps 4096`** (98k-sample rollouts at 24 envs). The decisive event is
+  terminal, so a rollout must contain whole episodes for the catch reward to
+  propagate back through GAE.
+
+`--device cuda` is the default despite SB3 warning that MLP policies belong on
+CPU. That warning assumes small batches; measured here it is 12,400 fps on GPU
+versus 600 on CPU, because 24 parallel envs produce batches large enough for
+the GPU to win decisively.
+
+If the policy collapses to a degenerate action early, raise `--ent-coef`
+(default 0.002) to 0.01.
