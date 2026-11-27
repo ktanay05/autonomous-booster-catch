@@ -216,6 +216,24 @@ def main() -> None:
     cfg = get_stage(args.stage)
     print(cfg.summary())
     print()
+
+    # Refuse to start on a task that cannot be done. Zero success rate has
+    # two very different causes -- an untrained policy and an impossible
+    # configuration -- and they look identical on a training curve, so the
+    # configuration is ruled out before any compute is spent.
+    problems = cfg.validate_feasibility()
+    if problems:
+        print("TASK FEASIBILITY: FAILED")
+        for pr in problems:
+            print(f"  ! {pr}")
+        if not args.force:
+            print()
+            print("Refusing to train. Pass --force to override.")
+            raise SystemExit(1)
+        print("  (overridden by --force)")
+    else:
+        print("Task feasibility: OK")
+    print()
     reward_warnings = RewardConfig().validate()
     if reward_warnings:
         print("Reward weight warnings:")

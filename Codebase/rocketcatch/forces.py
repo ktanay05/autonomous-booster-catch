@@ -158,6 +158,7 @@ def aero_wrench(
     quat: np.ndarray,
     cfg: AeroConfig,
     rocket: RocketConfig,
+    omega_body: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Aerodynamic force and torque, both in the body frame.
 
@@ -167,14 +168,30 @@ def aero_wrench(
     costs speed, which is a real part of why terrestrial return is harder
     than planetary landing.
 
-    The transverse force acts at the centre of pressure, which for a cylinder
-    is near the geometric centre. Because the centre of mass is also at the
-    geometric centre under the uniform-density assumption, the aerodynamic
-    moment arm is nominally zero. A small destabilising arm is included
-    anyway: a real booster's centre of mass sits below its centre of pressure
-    (engines are heavy), making it aerodynamically *unstable* in this regime,
-    which the controller must actively counter. Omitting this would make the
-    task easier than reality in a way that flatters the result.
+    Three moment contributions, and all three are needed:
+
+      * A *static* moment from the centre-of-pressure offset above the
+        centre of mass. A real booster's engines are heavy and at the base,
+        so the centre of mass sits below the centre of pressure.
+
+      * *Pitch damping*, which opposes angular velocity. This is not
+        optional. A rotating slender body sees a spanwise velocity gradient:
+        the nose and tail move through the air in opposite directions, and
+        the resulting differential drag opposes the rotation. Omitting it
+        leaves a stiff but *undamped* rotational oscillator, which
+        accumulates angular rate without bound under gimbal excitation.
+        The symptom is terminal angular rates many times larger than full
+        actuator authority could produce -- 2035 deg/s observed against a
+        284 deg/s ceiling, which is how this omission was found.
+
+      * No moment about the roll axis: a body of revolution has no
+        aerodynamic roll stiffness, and roll damping from skin friction is
+        negligible at these speeds.
+
+    Args:
+        omega_body: body-frame angular velocity [rad/s]. Required for the
+            damping term; omitting it silently disables damping, which is
+            the bug this signature now makes visible.
 
     Returns:
         (force_body, torque_body), both shape (3,) in N and N m.
@@ -214,13 +231,35 @@ def aero_wrench(
 
     force_body = np.array([f_trans[0], f_trans[1], f_axial])
 
-    # Destabilising moment from the centre-of-pressure offset above the centre
-    # of mass. Arm is a fraction of body length; positive means the vehicle
-    # tends to weathercock away from the airflow rather than into it.
+    # ---- Static moment from the centre-of-pressure offset ----
     cp_arm = cfg.cp_offset_fraction * rocket.length
     torque_body = np.array(
         [-cp_arm * force_body[1], cp_arm * force_body[0], 0.0]
     )
+
+    # ---- Pitch damping ----
+    # Integrating the differential drag of a rotating slender body along its
+    # length gives a moment proportional to omega, with a lever that scales
+    # as length^3. The standard form is
+    #
+    #     M = -(1/2) rho V Cd_t d (L^3 / 12) omega
+    #
+    # for a uniform body of length L and diameter d rotating about its
+    # centre. The L^3 factor is why this term dominates for a slender
+    # vehicle and why neglecting it is not a small error.
+    if omega_body is not None:
+        lever = rocket.length**3 / 12.0
+        damp = (
+            0.5
+            * cfg.air_density
+            * speed
+            * cfg.cd_transverse
+            * (2.0 * rocket.radius)
+            * lever
+            * cfg.pitch_damping_scale
+        )
+        torque_body[0] -= damp * omega_body[0]
+        torque_body[1] -= damp * omega_body[1]
 
     return force_body, torque_body
 
@@ -318,6 +357,7 @@ def world_wrench(
     velocity_world: np.ndarray,
     aero: AeroConfig,
     rocket: RocketConfig,
+    omega_body: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Total force and torque to hand to MuJoCo.
 
@@ -330,7 +370,9 @@ def world_wrench(
         (force_world, torque_body), both shape (3,).
     """
     rot = quat_to_matrix(quat)
-    f_aero_body, tau_aero_body = aero_wrench(velocity_world, quat, aero, rocket)
+    f_aero_body, tau_aero_body = aero_wrench(
+        velocity_world, quat, aero, rocket, omega_body
+    )
 
     force_world = rot @ (decoded.thrust_body + f_aero_body)
     torque_body = decoded.torque_body + tau_aero_body

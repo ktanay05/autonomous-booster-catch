@@ -175,14 +175,16 @@ class RewardConfig:
     it when to start decelerating, which is the hardest part of the task.
     """
 
-    envelope_decel: float = 6.0
+    envelope_decel: float = 4.0
     """Effective deceleration defining the descent envelope [m/s^2].
 
-    About a third of the ~18.4 m/s^2 peak, so the profile is flyable with
-    substantial authority in reserve. At the full peak the envelope would be
-    exactly critical and any disturbance unrecoverable; at a third, the
-    controller can both track the envelope and reject disturbances, which a
-    hand-written PD cascade confirmed it needs.
+    Roughly 45% of the 9.0 m/s^2 peak available at 45 t, so the profile is
+    flyable with authority in reserve for disturbance rejection. At the full
+    peak the envelope would be exactly critical and any upset unrecoverable.
+
+    Must be checked against the vehicle rather than set by habit: an earlier
+    6.0 was fine against an 18.4 m/s^2 peak but would be two-thirds of
+    authority at 45 t.
     """
 
     envelope_v_max: float = 60.0
@@ -305,7 +307,7 @@ class RewardConfig:
         # Fuel is now the task's only resource constraint, so the budget must
         # comfortably exceed a nominal descent or fuel exhaustion becomes the
         # dominant early-training failure and starves the catch signal.
-        nominal_fuel = 1400.0  # ~200 m envelope-tracking descent
+        nominal_fuel = 2600.0  # ~300 m envelope-tracking descent at 45 t
         if rocket.propellant_budget < 2.0 * nominal_fuel:
             warnings.append(
                 f"propellant_budget ({rocket.propellant_budget:.0f} kg) is "

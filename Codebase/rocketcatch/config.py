@@ -49,8 +49,20 @@ class RocketConfig:
     """
 
     # ---- Geometry and mass ----
-    mass: float = 30_000.0
-    """Constant booster mass [kg]: ~22 t dry + ~8 t landing propellant reserve.
+    mass: float = 45_000.0
+    """Constant booster mass [kg]: ~22 t dry + ~23 t landing propellant reserve.
+
+    Sized so the vehicle can actually descend under power. With the 845 kN
+    Merlin and a 40% throttle floor, the minimum thrust is 338 kN; the
+    vehicle must weigh more than that to descend at all. At 45 t it hovers
+    at 52% throttle -- close to where a real booster sits on a landing burn,
+    and leaving authority on both sides of hover.
+
+    An earlier 30 t value made the task physically unachievable: minimum
+    thrust exceeded weight, so the vehicle always decelerated upward and
+    needed 856 m to arrest 50 m/s against a 250 m start. A trained policy
+    arrived at 45.7 m/s not because it had failed to learn, but because
+    nothing better was reachable.
 
     Mass is held *constant* rather than depleted. The proposal states this
     explicitly, and it is a deliberate simplification: propellant is still a
@@ -187,15 +199,49 @@ class RocketConfig:
     def min_decel(self) -> float:
         """Vertical acceleration at minimum throttle [m/s^2].
 
-        Negative means the vehicle still accelerates downward at minimum
-        throttle, i.e. the engine cannot hover at its throttle floor. For
-        Falcon 9 figures this is positive (~1.3 m/s^2), meaning minimum
-        throttle slightly exceeds weight -- so the vehicle *cannot* descend at
-        constant velocity with the engine lit, and must instead time a
-        decelerating burn. This is the real 'hoverslam' / suicide-burn
-        constraint and it is what makes burn timing non-trivial.
+        Must be NEGATIVE, i.e. the vehicle still accelerates downward at the
+        throttle floor. A positive value means minimum thrust exceeds weight,
+        so the vehicle can never descend under power and the landing task is
+        unachievable regardless of policy. `assert_controllable()` checks it.
+
+        At 45 t with a 40% floor this is about -2.3 m/s^2, so the vehicle
+        descends gently at minimum throttle and brakes hard at full throttle:
+        authority on both sides of hover, which is what makes burn timing a
+        real decision rather than a forced one.
         """
         return self.min_throttle * self.max_thrust / self.mass - GRAVITY
+
+    @property
+    def hover_throttle(self) -> float:
+        """Throttle fraction at which thrust exactly balances weight [-]."""
+        return self.mass * GRAVITY / self.max_thrust
+
+    def assert_controllable(self) -> None:
+        """Fail loudly if the vehicle cannot physically fly the task.
+
+        Three independent ways a mass/thrust pairing can make the task
+        impossible, each of which would otherwise present as a policy that
+        stubbornly refuses to learn:
+
+          * minimum thrust exceeds weight, so it can never descend;
+          * maximum thrust cannot exceed weight, so it can never brake;
+          * braking authority is too weak to arrest the initial descent
+            within the available altitude.
+        """
+        if self.min_decel >= 0.0:
+            raise ValueError(
+                f"vehicle cannot descend under power: minimum thrust "
+                f"{self.min_throttle * self.max_thrust / 1e3:.0f} kN exceeds "
+                f"weight {self.mass * GRAVITY / 1e3:.0f} kN "
+                f"(hover needs {self.hover_throttle:.1%} throttle but the "
+                f"floor is {self.min_throttle:.1%}). Raise mass, lower "
+                f"max_thrust, or lower min_throttle."
+            )
+        if self.max_decel <= 0.0:
+            raise ValueError(
+                f"vehicle cannot brake: max thrust-to-weight is "
+                f"{self.max_twr:.2f}, must exceed 1.0"
+            )
 
     @property
     def pitch_authority(self) -> float:
@@ -416,8 +462,14 @@ class InitialConditions:
     preserving the hard part of the problem.
     """
 
-    altitude_range: tuple[float, float] = (200.0, 300.0)
-    """Initial altitude above ground [m]."""
+    altitude_range: tuple[float, float] = (250.0, 350.0)
+    """Initial altitude above ground [m].
+
+    Raised, and descent speeds lowered, to match the vehicle's real braking
+    authority. At 45 t the peak deceleration is 9.0 m/s^2, so arresting
+    50 m/s takes 139 m -- which does not fit above a 50 m catch plane from a
+    200 m start. The pairing is checked by `validate_feasibility()`.
+    """
 
     radial_range: tuple[float, float] = (20.0, 60.0)
     """Initial horizontal distance from the tower axis [m]."""
@@ -427,8 +479,12 @@ class InitialConditions:
     rotational symmetry makes this free, and it forces the arms to actually
     slew rather than starting conveniently aligned."""
 
-    descent_speed_range: tuple[float, float] = (40.0, 60.0)
-    """Initial downward speed [m/s]."""
+    descent_speed_range: tuple[float, float] = (25.0, 45.0)
+    """Initial downward speed [m/s].
+
+    Lowered from 40-60 to fit the 9.0 m/s^2 braking authority: 45 m/s needs
+    113 m to arrest, leaving real margin below a 250-350 m start.
+    """
 
     lateral_speed_range: tuple[float, float] = (0.0, 10.0)
     """Initial horizontal speed magnitude [m/s]."""
@@ -541,6 +597,24 @@ class AeroConfig:
     cd_transverse: float = 1.2
     """Drag coefficient broadside [-]."""
 
+    pitch_damping_scale: float = 1.0
+    """Multiplier on the aerodynamic pitch-damping moment [-].
+
+    Aerodynamic damping is physically real and essential: a rotating slender
+    body sees a spanwise velocity gradient, and the resulting differential
+    drag opposes the rotation. Without it the vehicle is a stiff but
+    *undamped* rotational oscillator that accumulates angular rate without
+    bound under gimbal excitation.
+
+    The omission of this term produced terminal angular rates of 2035 deg/s
+    in a trained policy, against a 284 deg/s ceiling from full gimbal
+    authority -- physically impossible, which is how it was diagnosed.
+
+    1.0 uses the slender-body estimate. Lower values model a less damped
+    vehicle; zero reproduces the undamped bug and should only be used to
+    demonstrate it.
+    """
+
     cp_offset_fraction: float = 0.08
     """Centre-of-pressure offset above the centre of mass, as a fraction of
     body length [-].
@@ -603,6 +677,69 @@ class TaskConfig:
     name: str = "base"
     """Stage identifier, used for run directories and logging."""
 
+    def validate_feasibility(self) -> list[str]:
+        """Check that the task is physically achievable before training.
+
+        Zero success rate has two very different causes -- a policy that has
+        not learned, and a task that cannot be done -- and they are
+        indistinguishable from a training curve. This method rules out the
+        second.
+
+        It exists because of a real failure: a 30 t vehicle paired with a
+        845 kN engine at a 40% throttle floor had minimum thrust exceeding
+        weight, so it could never descend under power and needed 856 m to
+        arrest 50 m/s from a 250 m start. Training ran to completion and
+        reported 0/1000 catches with a 45.7 m/s median arrival speed. The
+        policy was behaving correctly; the configuration was impossible.
+        """
+        problems: list[str] = []
+        r, c, i = self.rocket, self.catcher, self.init
+
+        try:
+            r.assert_controllable()
+        except ValueError as exc:
+            problems.append(str(exc))
+            return problems  # everything downstream is meaningless
+
+        # Worst case: lowest start, fastest descent.
+        usable = i.altitude_range[0] - c.catch_altitude
+        v_max = i.descent_speed_range[1]
+        needed = v_max * v_max / (2.0 * r.max_decel)
+        if needed > usable:
+            problems.append(
+                f"cannot arrest the initial descent: {v_max:.0f} m/s needs "
+                f"{needed:.0f} m at {r.max_decel:.1f} m/s^2, but only "
+                f"{usable:.0f} m is available above the catch plane. Lower "
+                f"descent_speed_range, raise altitude_range, or raise "
+                f"max_decel (more thrust or less mass)."
+            )
+        elif needed > 0.75 * usable:
+            problems.append(
+                f"arresting the initial descent uses {needed / usable:.0%} of "
+                f"the available altitude; little margin for manoeuvring"
+            )
+
+        # The arms must be able to reach a worst-case azimuth in time.
+        descent_time = usable / max(v_max, 1e-9)
+        slew_time = math.pi / max(c.yaw_rate_max, 1e-9)
+        if self.arms_enabled and slew_time > 4.0 * descent_time:
+            problems.append(
+                f"arms cannot plausibly reach a 180 deg azimuth error: "
+                f"{slew_time:.1f} s to slew versus {descent_time:.1f} s of "
+                f"descent. The rocket must fly most of the way around, which "
+                f"may be infeasible."
+            )
+
+        # The vehicle must start inside or near the reachable annulus.
+        if i.radial_range[1] > 8.0 * c.r_max:
+            problems.append(
+                f"initial radius up to {i.radial_range[1]:.0f} m against an "
+                f"annulus ending at {c.r_max:.0f} m; the lateral correction "
+                f"may dominate the task"
+            )
+
+        return problems
+
     def summary(self) -> str:
         """Human-readable derived-quantity report.
 
@@ -647,7 +784,7 @@ def stage_hover() -> TaskConfig:
         # only thing bounding an episode that never reaches the catch plane.
         fuel_limited=True,
         init=InitialConditions(
-            altitude_range=(120.0, 160.0),
+            altitude_range=(130.0, 170.0),
             radial_range=(0.0, 5.0),
             descent_speed_range=(5.0, 15.0),
             lateral_speed_range=(0.0, 2.0),
@@ -680,9 +817,9 @@ def stage_fixed_azimuth() -> TaskConfig:
         arms_enabled=False,
         fuel_limited=True,
         init=InitialConditions(
-            altitude_range=(180.0, 240.0),
+            altitude_range=(220.0, 300.0),
             radial_range=(10.0, 30.0),
-            descent_speed_range=(25.0, 45.0),
+            descent_speed_range=(20.0, 35.0),
             lateral_speed_range=(0.0, 5.0),
             tilt_range=(0.0, 5.0 * DEG),
             angular_rate_range=(0.0, 2.0 * DEG),

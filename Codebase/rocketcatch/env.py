@@ -205,7 +205,7 @@ class RocketCatchEnv(gym.Env):
 
         # ---- 3. Integrate ----
         force_world, torque_body = world_wrench(
-            decoded, quat0, vel0, cfg.aero, cfg.rocket
+            decoded, quat0, vel0, cfg.aero, cfg.rocket, omega_body=omega0
         )
         self.scene.data.xfrc_applied[self.scene.booster_bid, :3] = force_world
         self.scene.data.xfrc_applied[self.scene.booster_bid, 3:] = torque_body

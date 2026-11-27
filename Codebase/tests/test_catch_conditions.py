@@ -306,10 +306,19 @@ class TestFeasibilityDiagnostics:
         unwinnable and zero success rate would be the environment's fault
         rather than the policy's.
         """
-        r = RocketConfig()
-        need = stopping_distance(60.0, r.max_decel)
-        available = 200.0 - CAT.catch_altitude
-        assert need < available, f"need {need:.0f} m, have {available:.0f} m"
+        from rocketcatch.config import InitialConditions
+
+        r, init = RocketConfig(), InitialConditions()
+        # Read the worst case from config rather than hard-coding it, so the
+        # test cannot silently pass after the vehicle or the initial
+        # conditions are retuned.
+        v_max = init.descent_speed_range[1]
+        available = init.altitude_range[0] - CAT.catch_altitude
+        need = stopping_distance(v_max, r.max_decel)
+        assert need < available, (
+            f"arresting {v_max:.0f} m/s needs {need:.0f} m but only "
+            f"{available:.0f} m is available above the catch plane"
+        )
 
     def test_slew_time_closed_form(self):
         assert azimuth_slew_time(math.pi, 0.35) == pytest.approx(math.pi / 0.35)
@@ -318,4 +327,78 @@ class TestFeasibilityDiagnostics:
         """350 deg of error is really 10 deg the other way."""
         assert azimuth_slew_time(350.0 * DEG, 0.35) == pytest.approx(
             10.0 * DEG / 0.35, rel=1e-6
+        )
+
+
+class TestConfigurationFeasibility:
+    """The configuration itself must describe an achievable task.
+
+    These are the checks that would have caught a real failure: a 30 t
+    vehicle with a 845 kN engine and a 40% throttle floor had minimum thrust
+    exceeding weight, so it could never descend under power. Training ran to
+    completion and reported 0/1000 catches at a 45.7 m/s median arrival. The
+    policy was fine; the task was impossible.
+    """
+
+    def test_vehicle_can_descend_under_power(self):
+        """Minimum thrust must be less than weight.
+
+        Otherwise the vehicle accelerates upward whenever the engine is lit
+        and can only descend by spending initial momentum.
+        """
+        r = RocketConfig()
+        assert r.min_decel < 0.0, (
+            f"minimum thrust gives {r.min_decel:+.2f} m/s^2; the vehicle "
+            f"cannot descend (hover needs {r.hover_throttle:.1%} throttle "
+            f"but the floor is {r.min_throttle:.1%})"
+        )
+
+    def test_vehicle_can_brake(self):
+        r = RocketConfig()
+        assert r.max_decel > 0.0 and r.max_twr > 1.0
+
+    def test_authority_on_both_sides_of_hover(self):
+        """Hover throttle must lie strictly inside the throttle range.
+
+        This is what makes burn timing a decision rather than a forced
+        outcome: the policy can choose to descend, hold, or brake.
+        """
+        r = RocketConfig()
+        assert r.min_throttle < r.hover_throttle < 1.0
+
+    def test_assert_controllable_passes(self):
+        RocketConfig().assert_controllable()
+
+    def test_assert_controllable_catches_underweight_vehicle(self):
+        from dataclasses import replace
+
+        bad = replace(RocketConfig(), mass=20_000.0)
+        with pytest.raises(ValueError, match="cannot descend"):
+            bad.assert_controllable()
+
+    def test_assert_controllable_catches_underpowered_vehicle(self):
+        from dataclasses import replace
+
+        bad = replace(RocketConfig(), max_thrust=100_000.0)
+        with pytest.raises(ValueError, match="cannot brake|cannot descend"):
+            bad.assert_controllable()
+
+    @pytest.mark.parametrize(
+        "stage",
+        ["stage1_hover", "stage2_fixed_azimuth", "stage3_full_catch", "stage4_noisy"],
+    )
+    def test_every_curriculum_stage_is_feasible(self, stage):
+        from rocketcatch.config import get_stage
+
+        problems = get_stage(stage).validate_feasibility()
+        assert problems == [], f"{stage}: " + "; ".join(problems)
+
+    def test_envelope_decel_within_vehicle_authority(self):
+        """The shaping envelope must not command more braking than exists."""
+        from rocketcatch.rewards import RewardConfig
+
+        r, w = RocketConfig(), RewardConfig()
+        assert w.envelope_decel < 0.75 * r.max_decel, (
+            f"envelope commands {w.envelope_decel} m/s^2 against "
+            f"{r.max_decel:.1f} available; no margin for disturbances"
         )
