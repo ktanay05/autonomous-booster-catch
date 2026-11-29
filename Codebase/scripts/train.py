@@ -156,9 +156,11 @@ class ComponentLogger(BaseCallback):
         self._episodes = 0
 
 
-def make_env(stage: str, seed: int, rank: int):
+def make_env(stage: str, seed: int, rank: int, reward_cfg=None):
     def _init():
-        env = RocketCatchEnv(stage, warn_on_bad_weights=(rank == 0))
+        env = RocketCatchEnv(
+            stage, reward_cfg=reward_cfg, warn_on_bad_weights=(rank == 0)
+        )
         env = Monitor(env)
         env.reset(seed=seed + rank)
         return env
@@ -196,6 +198,12 @@ def main() -> None:
     p.add_argument("--gae-lambda", type=float, default=0.95)
     p.add_argument("--clip-range", type=float, default=0.2)
     p.add_argument("--n-epochs", type=int, default=4)
+    p.add_argument(
+        "--miss-penalty", type=float, default=None,
+        help="override the miss penalty; use a small value (e.g. -5) on early "
+             "stages so a plane crossing is not a guaranteed loss before the "
+             "policy can satisfy the terminal conjunction",
+    )
     p.add_argument("--ent-coef", type=float, default=0.002,
                    help="entropy bonus; raise if the policy collapses early")
     p.add_argument(
@@ -214,6 +222,16 @@ def main() -> None:
     out.mkdir(parents=True, exist_ok=True)
 
     cfg = get_stage(args.stage)
+
+    # Early stages use a small miss penalty. A large one makes every plane
+    # crossing a guaranteed loss before the policy can satisfy the terminal
+    # conjunction, so avoiding the plane becomes locally optimal -- observed
+    # as a policy that descended cleanly then gimballed itself over to stay
+    # airborne. Shrinking the penalty lets the first accidental catches
+    # happen and bootstrap the signal.
+    reward_cfg = RewardConfig(
+        miss_penalty=args.miss_penalty
+    ) if args.miss_penalty is not None else RewardConfig()
     print(cfg.summary())
     print()
 
@@ -234,7 +252,7 @@ def main() -> None:
     else:
         print("Task feasibility: OK")
     print()
-    reward_warnings = RewardConfig().validate()
+    reward_warnings = reward_cfg.validate()
     if reward_warnings:
         print("Reward weight warnings:")
         for w in reward_warnings:
@@ -250,7 +268,10 @@ def main() -> None:
     (out / "args.json").write_text(json.dumps(vars(args), indent=2))
 
     venv = SubprocVecEnv(
-        [make_env(args.stage, args.seed, i) for i in range(args.n_envs)]
+        [
+            make_env(args.stage, args.seed, i, reward_cfg)
+            for i in range(args.n_envs)
+        ]
     )
     # Normalising observations is one of the implementation details the PPO
     # ablation literature finds actually matters. Rewards are normalised too,

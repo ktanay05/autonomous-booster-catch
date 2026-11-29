@@ -114,21 +114,30 @@ class RewardConfig:
     between them is information the policy can use.
     """
 
-    crash_penalty: float = -100.0
+    crash_penalty: float = -300.0
     """Penalty for reaching the ground."""
 
-    bounds_penalty: float = -100.0
+    bounds_penalty: float = -400.0
     """Penalty for leaving the flight envelope.
 
-    Matched to the crash penalty so that flying away is not an escape from a
-    bad approach. If this is softer than a crash, a policy that has lost the
-    approach will learn to fly out of bounds deliberately.
+    Deliberately the harshest terminal outcome, and larger than the sum of
+    all shaping weights. Reason: shaping is net-positive per step for a
+    policy that is improving *any* component, so a longer episode accrues
+    more of it. Flying away is the cheapest way to extend an episode, which
+    makes it an attractor unless leaving the envelope costs more than the
+    shaping the detour can buy.
+
+    A trained policy demonstrated exactly this. With bounds at -100 it
+    throttled up, climbed from 150 m to 456 m holding attitude near-perfectly
+    (tilt 1.9 deg, rate 1.2 deg/s -- both inside tolerance), and exited
+    sideways at r = 357 m on 96% of episodes. Arithmetic: flying away scored
+    about +13 against roughly +10 for attempting a catch and missing.
     """
 
     fuel_penalty: float = -50.0
     """Penalty for propellant exhaustion."""
 
-    timeout_penalty: float = -20.0
+    timeout_penalty: float = -100.0
     """Penalty for exceeding the episode time limit.
 
     Mild: a timeout usually means the vehicle is still flying under control,
@@ -143,8 +152,28 @@ class RewardConfig:
     w_velocity: float = 8.0
     """Weight on relative-velocity-reduction potential."""
 
-    w_attitude: float = 4.0
-    """Weight on upright-attitude potential."""
+    w_attitude: float = 14.0
+    """Weight on upright-attitude potential.
+
+    Comparable to w_position, because attitude and position are equally
+    binding: the terminal condition requires both, and a vehicle that cannot
+    hold attitude cannot control its lateral motion either, since the only
+    lateral force available is tilted thrust.
+    """
+
+    attitude_scale: float = 5.0 * (math.pi / 180.0)
+    """Tilt scale for the attitude potential [rad], set at the terminal
+    tolerance so half the penalty is spent by the time the limit is reached."""
+
+    w_rate: float = 8.0
+    """Weight on the angular-rate potential.
+
+    Separate from attitude because a vehicle tumbling through upright scores
+    perfectly on tilt while being unable to stop.
+    """
+
+    rate_scale: float = 10.0 * (math.pi / 180.0)
+    """Angular-rate scale [rad/s], twice the 5 deg/s terminal tolerance."""
 
     w_alignment: float = 6.0
     """Weight on arm/vehicle azimuth alignment potential.
@@ -298,6 +327,22 @@ class RewardConfig:
                 f"c_arms ({self.c_arms}) is large; the arms may stay parked, "
                 "collapsing the task to fixed-target landing"
             )
+        # Shaping is net-positive per step while any component improves, so
+        # a longer episode accrues more. Leaving the envelope must therefore
+        # cost more than the shaping an evasive detour can buy, or flying
+        # away becomes the optimal policy.
+        shaping_budget = (
+            self.w_position + self.w_velocity + self.w_envelope
+            + self.w_attitude + self.w_rate + self.w_alignment
+        )
+        if abs(self.bounds_penalty) < 2.0 * shaping_budget:
+            warnings.append(
+                f"bounds_penalty ({self.bounds_penalty:.0f}) is less than "
+                f"2x the total shaping budget ({shaping_budget:.0f}); a "
+                f"policy may fly out of bounds to extend episodes and accrue "
+                f"shaping"
+            )
+
         if self.c_time <= 0.0:
             warnings.append(
                 "c_time is zero; potential shaping is path-independent, so "
@@ -336,6 +381,7 @@ class RewardBreakdown:
     shaping_velocity: float = 0.0
     shaping_envelope: float = 0.0
     shaping_attitude: float = 0.0
+    shaping_rate: float = 0.0
     shaping_alignment: float = 0.0
 
     cost_fuel: float = 0.0
@@ -353,6 +399,7 @@ class RewardBreakdown:
             + self.shaping_velocity
             + self.shaping_envelope
             + self.shaping_attitude
+            + self.shaping_rate
             + self.shaping_alignment
         )
 
@@ -383,6 +430,7 @@ def potential(
     arms: ArmState,
     cfg: RewardConfig,
     cat_cfg: CatcherConfig,
+    omega: np.ndarray | None = None,
 ) -> dict[str, float]:
     """Shaping potential Phi(s), decomposed by component.
 
@@ -456,8 +504,27 @@ def potential(
     phi_env = -v_excess / (v_excess + cfg.envelope_scale)
 
     # --- Attitude: upright ---
-    # cos(tilt) maps upright to 0 and inverted to -1, smoothly.
-    phi_att = (math.cos(tilt_angle(quat)) - 1.0) / 2.0
+    # The scale is deliberately tight. An earlier form, (cos(tilt) - 1)/2, is
+    # flat near upright: at 10 deg it returns -0.015, so with w_attitude = 4
+    # a 10 deg lean cost 0.06 reward units against a position term worth up
+    # to 12. Tilt was effectively free, and a trained policy duly drifted to
+    # 43 deg and flew sideways from r = 12 m to r = 87 m, failing every
+    # terminal clause while reaching the catch plane on every episode.
+    #
+    # -t/(t + scale) with scale at the terminal tolerance puts the steepest
+    # gradient exactly in the range that decides a catch: half the available
+    # penalty is spent by the time the vehicle reaches the 5 deg limit.
+    tilt = tilt_angle(quat)
+    phi_att = -tilt / (tilt + cfg.attitude_scale)
+
+    # --- Angular rate: settle the rotation ---
+    # Attitude alone is not enough. A vehicle passing through upright at high
+    # rate scores perfectly on tilt while being unable to stop, and the
+    # terminal condition rejects it on angular_rate. Penalising the rate
+    # directly gives the policy a reason to damp rotation rather than merely
+    # pass through the right attitude.
+    rate = float(np.linalg.norm(omega)) if omega is not None else 0.0
+    phi_rate = -rate / (rate + cfg.rate_scale)
 
     # --- Alignment: arm azimuth matched to the vehicle ---
     # The coordination term. Also gated by proximity, since alignment far out
@@ -471,6 +538,7 @@ def potential(
         "velocity": cfg.w_velocity * phi_vel,
         "envelope": cfg.w_envelope * phi_env,
         "attitude": cfg.w_attitude * phi_att,
+        "rate": cfg.w_rate * phi_rate,
         "alignment": cfg.w_alignment * phi_align,
     }
 
@@ -598,6 +666,7 @@ def compute_reward(
         shaping_velocity=clip(shaped["velocity"]),
         shaping_envelope=clip(shaped["envelope"]),
         shaping_attitude=clip(shaped["attitude"]),
+        shaping_rate=clip(shaped["rate"]),
         shaping_alignment=clip(shaped["alignment"]),
         cost_fuel=costs["fuel"],
         cost_arms=costs["arms"],

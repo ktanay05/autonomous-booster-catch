@@ -408,9 +408,9 @@ class TestComputeReward:
         """A pathological jump must not produce a gradient spike."""
         b = self._call(
             phi_before={"position": -1e6, "velocity": 0.0, "envelope": 0.0,
-                        "attitude": 0.0, "alignment": 0.0},
+                        "attitude": 0.0, "rate": 0.0, "alignment": 0.0},
             phi_after={"position": 1e6, "velocity": 0.0, "envelope": 0.0,
-                       "attitude": 0.0, "alignment": 0.0},
+                       "attitude": 0.0, "rate": 0.0, "alignment": 0.0},
         )
         assert abs(b.shaping_position) <= CFG.clip
 
@@ -562,3 +562,89 @@ class TestEnvelopeTerminalCompliance:
                 f"at h={h} the envelope commands {v:.2f} m/s, needing "
                 f"{need:.3f} m to reach tolerance"
             )
+
+
+class TestAttitudePotentialGradient:
+    """The attitude potential must have real gradient near upright.
+
+    Regression test for a diagnosed training failure. The original form
+    (cos(tilt) - 1)/2 is flat near zero: at 10 deg it returns -0.015, so with
+    w_attitude = 4 a 10 deg lean cost 0.06 reward units against a position
+    term worth up to 12. Tilt was effectively free, and a policy trained for
+    2M steps drifted to 43 deg and flew sideways from r = 12 m to r = 87 m --
+    reaching the catch plane on every episode while failing every clause.
+    """
+
+    def _att(self, deg):
+        arms = arms_at()
+        rel = relative_geometry(
+            np.array([10.0, 0.0, 150.0]), np.array([0.0, 0.0, -6.0]), arms, CAT
+        )
+        return potential(
+            rel, quat_from_tilt(deg * DEG, 0.0), arms, CFG, CAT, np.zeros(3)
+        )["attitude"]
+
+    def test_upright_is_zero(self):
+        assert self._att(0.0) == pytest.approx(0.0, abs=1e-12)
+
+    def test_small_tilt_is_already_costly(self):
+        """A 2 deg lean must cost real reward, not a rounding error.
+
+        This is the specific property whose absence caused the failure.
+        """
+        from rocketcatch.config import CatchConditions
+
+        cost = abs(self._att(2.0))
+        assert cost > 1.0, (
+            f"2 deg of tilt costs only {cost:.4f} reward units; the policy "
+            "will not learn to stay upright"
+        )
+
+    def test_half_the_penalty_spent_by_the_tolerance(self):
+        """The scale should sit at the terminal tolerance."""
+        from rocketcatch.config import CatchConditions
+
+        tol_deg = CatchConditions().max_tilt / DEG
+        at_tol = abs(self._att(tol_deg))
+        at_large = abs(self._att(90.0))
+        assert 0.4 < at_tol / at_large < 0.75
+
+    def test_monotonic_in_tilt(self):
+        vals = [self._att(d) for d in (0, 2, 5, 10, 20, 45, 90)]
+        assert vals == sorted(vals, reverse=True)
+
+    def test_comparable_in_weight_to_position(self):
+        """Attitude and position are equally binding, so weights should match.
+
+        Lateral control is only available through tilted thrust, so a vehicle
+        that cannot hold attitude cannot hold position either.
+        """
+        assert CFG.w_attitude >= 0.5 * CFG.w_position
+
+
+class TestAngularRatePotential:
+    """Rate needs its own term: upright-but-tumbling must not score well."""
+
+    def _rate(self, deg_s):
+        arms = arms_at()
+        rel = relative_geometry(
+            np.array([10.0, 0.0, 150.0]), np.array([0.0, 0.0, -6.0]), arms, CAT
+        )
+        return potential(
+            rel, UPRIGHT.copy(), arms, CFG, CAT,
+            np.array([0.0, deg_s * DEG, 0.0]),
+        )["rate"]
+
+    def test_still_is_zero(self):
+        assert self._rate(0.0) == pytest.approx(0.0, abs=1e-12)
+
+    def test_tumbling_is_penalised(self):
+        assert self._rate(100.0) < self._rate(10.0) < self._rate(1.0) < 0.0
+
+    def test_terminal_tolerance_is_already_costly(self):
+        """A vehicle at the rate limit should feel it."""
+        assert abs(self._rate(5.0)) > 1.0
+
+    def test_upright_tumbling_scores_worse_than_upright_still(self):
+        """The whole point: tilt alone cannot capture 'about to fall over'."""
+        assert self._rate(60.0) < self._rate(0.0)

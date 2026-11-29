@@ -880,7 +880,57 @@ def stage_noisy() -> TaskConfig:
     return replace(stage_full_catch(), name="stage4_noisy")
 
 
+def stage_descend() -> TaskConfig:
+    """Stage 0: get the vehicle onto the catch plane at all.
+
+    The purpose of this stage is to make the first successful catches happen
+    by accident, which is the only way to bootstrap a conjunctive terminal
+    reward. Six simultaneous conditions must hold for a catch, so until one
+    occurs the policy sees every plane crossing as a guaranteed penalty and
+    learns to avoid the plane -- the sparse-conjunctive exploration trap.
+
+    Observed directly: with stage-1 tolerances a policy descended cleanly for
+    200 steps (radius holding at 8-9 m, tilt under 1 deg, speed bleeding off
+    as intended), then deliberately gimballed over to 160 deg of tilt. Tipping
+    over kept it airborne and deferred a -50 it could not avoid.
+
+    So the tolerances here are wide enough that a merely competent descent
+    succeeds, and `miss_penalty` is small relative to shaping (set via the
+    stage's own reward config) so arriving imperfectly is not worse than not
+    arriving.
+    """
+    arm_r = 0.5 * (CatcherConfig().r_min + CatcherConfig().r_max)
+    return TaskConfig(
+        name="stage0_descend",
+        arms_enabled=False,
+        fuel_limited=True,
+        init=InitialConditions(
+            altitude_range=(100.0, 130.0),
+            radial_range=(arm_r - 2.0, arm_r + 2.0),
+            descent_speed_range=(5.0, 10.0),
+            lateral_speed_range=(0.0, 1.0),
+            tilt_range=(0.0, 2.0 * DEG),
+            angular_rate_range=(0.0, 0.5 * DEG),
+            azimuth_range=(-5.0 * DEG, 5.0 * DEG),
+            arm_yaw_range=(0.0, 0.0),
+            arm_radius_init=arm_r,
+        ),
+        catch=CatchConditions(
+            # Deliberately permissive: a controlled arrival anywhere near the
+            # arms counts. These tighten over the curriculum.
+            max_vertical_speed=10.0,
+            max_lateral_speed=8.0,
+            max_radial_error=8.0,
+            max_azimuth_error=60.0 * DEG,
+            max_tilt=30.0 * DEG,
+            max_angular_rate=40.0 * DEG,
+            require_grip_closed=False,
+        ),
+    )
+
+
 CURRICULUM = {
+    "stage0_descend": stage_descend,
     "stage1_hover": stage_hover,
     "stage2_fixed_azimuth": stage_fixed_azimuth,
     "stage3_full_catch": stage_full_catch,

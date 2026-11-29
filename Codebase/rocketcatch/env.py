@@ -347,7 +347,8 @@ class RocketCatchEnv(gym.Env):
             self.scene.position, self.scene.velocity, self.arms, self.cfg.catcher
         )
         return potential(
-            rel, self.scene.quaternion, self.arms, self.reward_cfg, self.cfg.catcher
+            rel, self.scene.quaternion, self.arms, self.reward_cfg,
+            self.cfg.catcher, omega=self.scene.angular_velocity,
         )
 
     def _observe(self) -> np.ndarray:

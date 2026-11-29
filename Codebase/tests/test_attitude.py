@@ -185,3 +185,104 @@ class TestWrapToPi:
         """
         err = wrap_to_pi(179.0 * DEG - (-179.0 * DEG))
         assert abs(err) == pytest.approx(2.0 * DEG, abs=1e-9)
+
+
+class TestNoSingularities:
+    """Attitude handling must be singularity-free everywhere on SO(3).
+
+    The project uses quaternions throughout and never forms an Euler triple.
+    These tests pin that down, because the failure mode of an Euler-based
+    implementation is not a crash: it is a policy that behaves correctly in
+    most of the state space and erratically near one attitude, which is
+    nearly impossible to attribute from a training curve.
+    """
+
+    def test_no_gimbal_lock_at_ninety_degrees(self):
+        """Pitch through 90 deg, where an Euler ZYX parameterisation dies.
+
+        At pitch = 90 the yaw and roll axes align: the rotation is still
+        perfectly well defined, but its Euler representation is not, and the
+        usual atan2 recovery evaluates atan2(0, 0).
+        """
+        for deg in (88.0, 89.0, 89.9, 90.0, 90.1, 91.0, 92.0):
+            q = quat_from_tilt(deg * DEG, 0.0)
+            assert tilt_angle(q) == pytest.approx(deg * DEG, abs=1e-9)
+            g = gravity_in_body(q)
+            assert np.all(np.isfinite(g))
+            assert np.linalg.norm(g) == pytest.approx(1.0, abs=1e-12)
+
+    def test_observation_continuous_across_azimuth_seam(self):
+        """No jump as the tilt direction sweeps through +/- pi.
+
+        This is the seam where an Euler yaw wraps by 2*pi. The attitude
+        observation must not notice it.
+        """
+        for tilt_deg in (5.0, 30.0, 60.0):
+            prev = None
+            worst = 0.0
+            for az in np.linspace(-math.pi, math.pi, 1801):
+                g = gravity_in_body(quat_from_tilt(tilt_deg * DEG, az))
+                if prev is not None:
+                    worst = max(worst, float(np.linalg.norm(g - prev)))
+                prev = g
+            # Adjacent samples are 0.2 deg apart, so a smooth function should
+            # change by far less than a wrap's O(2) jump.
+            assert worst < 0.01, f"discontinuity at tilt={tilt_deg}: {worst}"
+
+    def test_observation_continuous_through_inversion(self):
+        """Smooth from upright through 90 deg to fully inverted."""
+        prev = None
+        worst = 0.0
+        for t in np.linspace(0.0, math.pi, 1801):
+            g = gravity_in_body(quat_from_tilt(t, 0.7))
+            if prev is not None:
+                worst = max(worst, float(np.linalg.norm(g - prev)))
+            prev = g
+        assert worst < 0.01
+
+    def test_double_cover_is_invisible(self):
+        """q and -q are the same rotation, so must give the same observation.
+
+        The quaternion double cover is its own potential discontinuity: a
+        policy fed raw quaternion components would see a sign flip as a large
+        input change despite no physical change. Deriving the observation
+        from the rotation matrix makes it sign-invariant.
+        """
+        rng = np.random.default_rng(42)
+        for _ in range(200):
+            q = rng.normal(size=4)
+            q /= np.linalg.norm(q)
+            assert np.allclose(gravity_in_body(q), gravity_in_body(-q), atol=1e-12)
+            assert tilt_angle(q) == pytest.approx(tilt_angle(-q), abs=1e-12)
+
+    def test_tilt_defined_at_every_attitude(self):
+        """tilt_angle must be finite and in [0, pi] for any unit quaternion."""
+        rng = np.random.default_rng(43)
+        for _ in range(2000):
+            q = rng.normal(size=4)
+            q /= np.linalg.norm(q)
+            t = tilt_angle(q)
+            assert np.isfinite(t)
+            assert -1e-12 <= t <= math.pi + 1e-12
+
+    def test_no_euler_conversion_in_source(self):
+        """Guard against an Euler triple being reintroduced later.
+
+        Cheap structural check: the modules that touch attitude should not
+        acquire a conversion to roll/pitch/yaw. Comments are stripped before
+        the search so the explanatory prose about *avoiding* Euler angles
+        does not trip it.
+        """
+        import pathlib
+        import re
+
+        pkg = pathlib.Path(__file__).resolve().parent.parent / "rocketcatch"
+        banned = re.compile(r"\b(to_euler|from_euler|as_euler|euler_from|rpy)\b")
+        for path in pkg.glob("*.py"):
+            code = "\n".join(
+                line.split("#")[0] for line in path.read_text().splitlines()
+            )
+            # Drop docstrings too.
+            code = re.sub(r'""".*?"""', "", code, flags=re.S)
+            hit = banned.search(code)
+            assert hit is None, f"{path.name} introduces Euler conversion: {hit!r}"
