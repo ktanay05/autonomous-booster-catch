@@ -22,6 +22,8 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field, replace
+
+import numpy as np
 from typing import Literal
 
 # --------------------------------------------------------------------------
@@ -257,14 +259,35 @@ class RocketConfig:
         """Propellant mass flow at full thrust [kg/s]."""
         return self.max_thrust / (self.isp * GRAVITY)
 
-    def thrust_from_throttle(self, u: float) -> float:
-        """Map a normalised action in [-1, 1] to thrust [N].
+    def throttle_from_action(self, u: float) -> float:
+        """Map a normalised action in [-1, 1] to a throttle fraction.
 
-        The action is affine onto [min_throttle, 1] * max_thrust, so the
-        throttle floor is enforced by construction rather than by a penalty.
+        The mapping is piecewise-linear and **centred on hover**: action 0
+        holds altitude, negative descends, positive climbs. The throttle
+        floor is still enforced by construction at action -1.
+
+        Centring matters more than it looks. PPO initialises its policy mean
+        at zero, so whatever action 0 means is what a fresh policy does for
+        its first several thousand episodes. Under a naive affine map onto
+        [min_throttle, 1], action 0 was 70% throttle = +3.34 m/s^2, i.e.
+        climbing: the initial policy flew upward, tumbled (tail-first flight
+        is aerodynamically unstable), and left the envelope. It therefore
+        never sampled a descent and could not discover that descending earns
+        reward. A scripted controller got 68% catches on the same stage while
+        PPO got 0%, which is how the asymmetry was found.
+
+        With hover at action 0, random exploration is symmetric about the one
+        operating point the task is organised around.
         """
-        frac = self.min_throttle + 0.5 * (u + 1.0) * (1.0 - self.min_throttle)
-        return float(frac) * self.max_thrust
+        u = float(np.clip(u, -1.0, 1.0))
+        hover = self.hover_throttle
+        if u >= 0.0:
+            return hover + u * (1.0 - hover)
+        return hover + u * (hover - self.min_throttle)
+
+    def thrust_from_throttle(self, u: float) -> float:
+        """Map a normalised action in [-1, 1] to thrust [N]."""
+        return self.throttle_from_action(u) * self.max_thrust
 
 
 # --------------------------------------------------------------------------

@@ -402,3 +402,58 @@ class TestConfigurationFeasibility:
             f"envelope commands {w.envelope_decel} m/s^2 against "
             f"{r.max_decel:.1f} available; no margin for disturbances"
         )
+
+
+class TestThrottleMappingCentredOnHover:
+    """Action 0 must hold altitude, not climb.
+
+    PPO initialises its policy mean at zero, so whatever action 0 means is
+    what a fresh policy does for its first thousands of episodes. Under a
+    naive affine map onto [min_throttle, 1], action 0 was 70% throttle =
+    +3.34 m/s^2: the initial policy climbed, tumbled tail-first (which is
+    aerodynamically unstable), and left the envelope -- so it never sampled a
+    descent and could not discover that descending earns reward.
+
+    The asymmetry was unmistakable once measured: a scripted controller got
+    27/40 catches on stage 0 while a 2M-step PPO policy got 0, commanding
+    +0.85 throttle where hover is -0.59.
+    """
+
+    def test_zero_action_hovers(self):
+        r = RocketConfig()
+        accel = r.throttle_from_action(0.0) * r.max_thrust / r.mass - 9.80665
+        assert accel == pytest.approx(0.0, abs=1e-9), (
+            f"action 0 gives {accel:+.2f} m/s^2; a freshly initialised policy "
+            f"will {'climb' if accel > 0 else 'fall'} rather than hold"
+        )
+
+    def test_endpoints_span_the_full_range(self):
+        r = RocketConfig()
+        assert r.throttle_from_action(-1.0) == pytest.approx(r.min_throttle)
+        assert r.throttle_from_action(1.0) == pytest.approx(1.0)
+
+    def test_monotonic(self):
+        r = RocketConfig()
+        vals = [r.throttle_from_action(u) for u in np.linspace(-1, 1, 41)]
+        assert all(b >= a for a, b in zip(vals, vals[1:]))
+
+    def test_negative_descends_positive_climbs(self):
+        r = RocketConfig()
+        g = 9.80665
+        assert r.throttle_from_action(-0.5) * r.max_thrust / r.mass - g < 0
+        assert r.throttle_from_action(+0.5) * r.max_thrust / r.mass - g > 0
+
+    def test_clipped_outside_range(self):
+        r = RocketConfig()
+        assert r.throttle_from_action(-5.0) == pytest.approx(r.min_throttle)
+        assert r.throttle_from_action(5.0) == pytest.approx(1.0)
+
+    def test_decode_action_uses_the_centred_mapping(self):
+        """The force model must use it too, not re-derive its own."""
+        from rocketcatch.forces import GimbalState, decode_action
+
+        r = RocketConfig()
+        d = decode_action(
+            np.zeros(6), GimbalState(), r, 0.02, arms_enabled=False
+        )
+        assert d.throttle_frac == pytest.approx(r.hover_throttle, abs=1e-9)

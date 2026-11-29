@@ -330,7 +330,9 @@ def decode_action(
     """
     a = np.clip(np.asarray(action, dtype=np.float64), -1.0, 1.0)
 
-    throttle_frac = cfg.min_throttle + 0.5 * (a[0] + 1.0) * (1.0 - cfg.min_throttle)
+    # Hover-centred: action 0 holds altitude. See
+    # RocketConfig.throttle_from_action for why centring is load-bearing.
+    throttle_frac = cfg.throttle_from_action(a[0])
     gimbal_cmd = a[1:3].copy()
     gimbal_actual = gimbal.update(gimbal_cmd, cfg, dt).copy()
     roll_torque = float(a[3]) * cfg.max_roll_torque
