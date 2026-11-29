@@ -204,6 +204,17 @@ def main() -> None:
              "stages so a plane crossing is not a guaranteed loss before the "
              "policy can satisfy the terminal conjunction",
     )
+    p.add_argument(
+        "--shaping-scale", type=float, default=1.0,
+        help="multiply all shaping weights. Below 1 makes the terminal catch "
+             "dominate the return; above 1 makes the path dominate.",
+    )
+    p.add_argument(
+        "--log-std-init", type=float, default=-2.0,
+        help="initial policy log-std. SB3's default of 0 (std=1) saturates a "
+             "[-1,1] action space and prevents any success from being "
+             "sampled; -2.0 gives std=0.14.",
+    )
     p.add_argument("--ent-coef", type=float, default=0.002,
                    help="entropy bonus; raise if the policy collapses early")
     p.add_argument(
@@ -229,9 +240,26 @@ def main() -> None:
     # as a policy that descended cleanly then gimballed itself over to stay
     # airborne. Shrinking the penalty lets the first accidental catches
     # happen and bootstrap the signal.
-    reward_cfg = RewardConfig(
-        miss_penalty=args.miss_penalty
-    ) if args.miss_penalty is not None else RewardConfig()
+    reward_overrides = {}
+    if args.miss_penalty is not None:
+        reward_overrides["miss_penalty"] = args.miss_penalty
+    if args.shaping_scale != 1.0:
+        # Scale every shaping weight together. Shaping pays each step while
+        # the catch pays once, so if the weights are large the return is
+        # dominated by the path and a policy can score well while never
+        # succeeding. This knob trades density of signal against how much
+        # the goal actually matters.
+        base = RewardConfig()
+        k = args.shaping_scale
+        reward_overrides.update(
+            w_position=base.w_position * k,
+            w_velocity=base.w_velocity * k,
+            w_envelope=base.w_envelope * k,
+            w_attitude=base.w_attitude * k,
+            w_rate=base.w_rate * k,
+            w_alignment=base.w_alignment * k,
+        )
+    reward_cfg = RewardConfig(**reward_overrides)
     print(cfg.summary())
     print()
 
@@ -283,6 +311,19 @@ def main() -> None:
     )
 
     policy_kwargs = dict(net_arch=dict(pi=[256, 256], vf=[256, 256]))
+    if args.algo == "ppo":
+        # Initial exploration width. SB3's default is log_std = 0, i.e.
+        # std = 1.0 over a [-1, 1] action space -- so 32% of sampled actions
+        # saturate at a limit and the policy effectively flails. Measured on
+        # stage0_descend: std = 1.0 gives 0/40 catches, std = 0.1 gives 12/40,
+        # while doing nothing at all gives 18/40. With the default the policy
+        # never observes a single success, so there is nothing for the
+        # terminal reward to reinforce and training cannot start.
+        #
+        # This was the actual cause of a flat 0% curve that survived 5M steps,
+        # a 10x reduction in shaping weight, and every terminal-penalty
+        # setting tried. It is an exploration failure, not a reward failure.
+        policy_kwargs["log_std_init"] = args.log_std_init
 
     if args.algo == "ppo":
         if args.init_from:

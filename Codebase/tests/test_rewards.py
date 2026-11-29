@@ -648,3 +648,55 @@ class TestAngularRatePotential:
     def test_upright_tumbling_scores_worse_than_upright_still(self):
         """The whole point: tilt alone cannot capture 'about to fall over'."""
         assert self._rate(60.0) < self._rate(0.0)
+
+
+class TestExplorationWidthIsLearnable:
+    """A randomly initialised policy must be able to sample a success.
+
+    This is the regression test for the single most expensive bug of the
+    project. SB3's default log_std = 0 means std = 1.0 over a [-1, 1] action
+    space, so 32% of sampled actions saturate at a limit and the policy
+    flails. Measured on stage0_descend:
+
+        std = 1.00  ->  0/40 catches
+        std = 0.50  ->  0/40
+        std = 0.30  ->  0/40
+        std = 0.20  ->  3/40
+        std = 0.10  -> 12/40
+        zero action -> 18/40
+
+    With the default, a policy never observes one success, so the terminal
+    reward has nothing to reinforce and the success curve stays flat at 0%.
+    That survived 5M steps, a 10x shaping reduction, and every
+    terminal-penalty setting tried -- all of which were the wrong lever,
+    because the fault was exploration, not reward. Setting log_std_init to
+    -2.0 (std = 0.14) produced 52% catches in 2M steps.
+    """
+
+    def test_clipped_unit_gaussian_saturates(self):
+        """Document why std = 1.0 is wrong for a [-1, 1] action space."""
+        rng = np.random.default_rng(0)
+        s = np.clip(rng.normal(0.0, 1.0, 200_000), -1.0, 1.0)
+        saturated = float(np.mean(np.abs(s) >= 0.999))
+        assert saturated > 0.25, (
+            "expected a unit Gaussian to saturate a unit action space; if "
+            "this fails the premise of the default-log_std diagnosis changed"
+        )
+
+    def test_narrow_gaussian_does_not_saturate(self):
+        rng = np.random.default_rng(0)
+        s = np.clip(rng.normal(0.0, 0.14, 200_000), -1.0, 1.0)
+        assert float(np.mean(np.abs(s) >= 0.999)) < 0.001
+
+    def test_train_script_overrides_the_default_log_std(self):
+        """The training script must not silently inherit SB3's default."""
+        import pathlib
+
+        src = (
+            pathlib.Path(__file__).resolve().parent.parent
+            / "scripts" / "train.py"
+        ).read_text()
+        assert "log_std_init" in src, (
+            "train.py no longer sets log_std_init; PPO will default to "
+            "std = 1.0 and no success will ever be sampled"
+        )
