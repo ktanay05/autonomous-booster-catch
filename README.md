@@ -118,19 +118,26 @@ decision rate the policy was trained with.
 # Stage 3, best policy: expect 725/1000 = 72.5%, 95% CI [69.7%, 75.2%]
 python scripts/evaluate.py --model checkpoints/stage3_residual/model.zip --episodes 1000
 
-# Stage 3, the controller alone on the same episodes: expect 57.9%
-python scripts/evaluate.py --model checkpoints/stage3_residual/model.zip --episodes 1000 --zero-policy
+# Stage 3, hand-coded controller alone: expect 579/1000 = 57.9%
+python scripts/run_controller.py --stage stage3_full_catch --episodes 1000
 
-# Stage 2: expect 95.8%, and 95.2% for the controller alone
+# Stage 2: expect 958/1000 = 95.8% for the policy and 952/1000 = 95.2% for the controller
 python scripts/evaluate.py --model checkpoints/stage2_residual/model.zip --episodes 1000
-python scripts/evaluate.py --model checkpoints/stage2_residual/model.zip --episodes 1000 --zero-policy
+python scripts/run_controller.py --stage stage2_fixed_azimuth --episodes 1000
 ```
+
+All four numbers were re-checked on a fresh install from this repository and
+match exactly. `evaluate.py --zero-policy` also runs the controller alone, but
+on the evaluation script's own episode set, so it gives a slightly different
+number (596/1000 = 59.6% on stage 3, within the confidence interval).
 
 Episode start states are drawn from a fixed seed (`--seed`, default 12345),
 so the same software versions give the same numbers. A different MuJoCo,
 NumPy or PyTorch version can shift individual episodes and move the rate by
-about a point. 1000 episodes take roughly 10-20 minutes on one CPU core; use
-`--episodes 200` for a quick check.
+about a point. Evaluation runs on the CPU, one episode at a time: 1000
+episodes take roughly 10 minutes (controller alone) to an hour (stage 3
+policy) on one core. Use `--episodes 200` for a quick check, or run several
+evaluations in parallel.
 
 Besides the success rate, `evaluate.py` prints the outcome breakdown (catch,
 miss, crash, fuel exhausted, ...), which catch clauses failed, terminal
@@ -138,11 +145,7 @@ errors at the catch plane against the tolerances, fuel used and, for residual
 policies, how much of the control effort comes from the learned policy.
 `--out results.json` saves all of it.
 
-The controller can also be run on any stage without a policy:
-
-```bash
-python scripts/run_controller.py --stage stage3_full_catch --episodes 200
-```
+`run_controller.py` works on any stage (`stage0_descend` to `stage3_full_catch`).
 
 ## Using the environment in your own code
 
