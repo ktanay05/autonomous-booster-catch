@@ -28,7 +28,7 @@ video = ["imageio[ffmpeg]>=2.34", "pillow>=10.0"]
 dev = ["pytest>=8.0"]
 
 [project.urls]
-Repository = "https://github.com/ktanay05/csce642-rocket-recovery"
+Repository = "https://github.com/ktanay05/autonomous-booster-catch"
 
 [tool.setuptools]
 packages = ["rocketcatch"]

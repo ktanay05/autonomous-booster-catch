@@ -1,6 +1,6 @@
 # Autonomous Rocket Booster Catch with Deep RL
 
-[![tests](https://github.com/ktanay05/csce642-rocket-recovery/actions/workflows/tests.yml/badge.svg)](https://github.com/ktanay05/csce642-rocket-recovery/actions/workflows/tests.yml)
+[![tests](https://github.com/ktanay05/autonomous-booster-catch/actions/workflows/tests.yml/badge.svg)](https://github.com/ktanay05/autonomous-booster-catch/actions/workflows/tests.yml)
 ![python](https://img.shields.io/badge/python-3.10%2B-blue)
 [![license](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
@@ -78,8 +78,8 @@ the learned policy does are in [`results/RESULTS.md`](results/RESULTS.md).
 Requires Python 3.10 or newer. Tested on Linux.
 
 ```bash
-git clone https://github.com/ktanay05/csce642-rocket-recovery.git
-cd csce642-rocket-recovery
+git clone https://github.com/ktanay05/autonomous-booster-catch.git
+cd autonomous-booster-catch
 
 # Option A: conda
 conda env create -f environment.yml
@@ -278,7 +278,7 @@ python scripts/visualize.py figures --model checkpoints/stage3_residual/model.zi
 <p align="center"><i>Shipped stage 3 policy on 40 episodes (seeds 1000-1039, 23 catches): 3D trajectories, top-down approach, one catch over time, and terminal states against the catch tolerances.</i></p>
 
 Full-resolution videos are attached to the
-[GitHub releases](https://github.com/ktanay05/csce642-rocket-recovery/releases).
+[GitHub releases](https://github.com/ktanay05/autonomous-booster-catch/releases).
 
 ## The task
 
