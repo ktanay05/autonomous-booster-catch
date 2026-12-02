@@ -1,69 +1,31 @@
-# ---------------------------------------------------------------
 # Python
-# ---------------------------------------------------------------
 __pycache__/
 *.py[cod]
-*$py.class
-*.so
-.Python
+*.egg-info/
 build/
 dist/
-*.egg-info/
-.eggs/
-venv/
 .venv/
-env/
+venv/
 
-# ---------------------------------------------------------------
-# Testing / tooling caches
-# ---------------------------------------------------------------
+# Tooling caches
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
 .ipynb_checkpoints/
-.coverage
-htmlcov/
 
-# ---------------------------------------------------------------
-# Training artifacts (regenerable; keep the repo cloneable)
-# ---------------------------------------------------------------
-Codebase/runs/
-Codebase/checkpoints/
-Codebase/outputs/
-*.zip
-*.pt
-*.pth
-*.ckpt
-events.out.tfevents.*
+# Training and rendering outputs (regenerate with scripts/)
+runs/
+outputs/
 wandb/
+events.out.tfevents.*
 
-# Keep evaluation summaries + figures that go in the report
-!Codebase/analysis/figures/**
-!Codebase/analysis/results/**
+# Large media: videos go in GitHub Releases, not git
+*.mp4
+*.npz
 
-# ---------------------------------------------------------------
-# LaTeX build artifacts (keep .tex, .bib, and final PDFs)
-# ---------------------------------------------------------------
-*.aux
-*.bbl
-*.blg
-*.log
-*.out
-*.toc
-*.synctex.gz
-*.fls
-*.fdb_latexmk
-*.nav
-*.snm
-*.vrb
-
-# ---------------------------------------------------------------
 # OS / editor
-# ---------------------------------------------------------------
 .DS_Store
 Thumbs.db
 *.swp
-*~
 .idea/
 .vscode/
-.pytest_cache/

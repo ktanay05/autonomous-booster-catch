@@ -1,0 +1,37 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "rocketcatch"
+version = "1.0.0"
+description = "Deep RL for autonomous rocket booster recovery: a MuJoCo/Gymnasium environment where one policy flies a descending booster and steers tower catch arms."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "Tanay Kumar" }, { name = "Priyank Dubey" }]
+keywords = ["reinforcement-learning", "ppo", "mujoco", "gymnasium", "rocket", "residual-rl"]
+dependencies = [
+    "mujoco>=3.1",
+    "gymnasium>=1.0",
+    "stable-baselines3>=2.3",
+    "torch>=2.2",
+    "numpy>=1.26",
+    "matplotlib>=3.8",
+    "tensorboard>=2.15",
+    "tqdm>=4.66",
+    "rich>=13.0",
+]
+
+[project.optional-dependencies]
+video = ["imageio[ffmpeg]>=2.34", "pillow>=10.0"]
+dev = ["pytest>=8.0"]
+
+[project.urls]
+Repository = "https://github.com/ktanay05/csce642-rocket-recovery"
+
+[tool.setuptools]
+packages = ["rocketcatch"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

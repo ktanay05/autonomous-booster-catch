@@ -1,0 +1,16 @@
+# Conda environment for rocketcatch.
+#
+#   conda env create -f environment.yml
+#   conda activate rocketcatch
+#
+# For GPU training, install the CUDA build of PyTorch in this environment
+# (https://pytorch.org/get-started/locally/) before or after creating it.
+name: rocketcatch
+channels:
+  - conda-forge
+dependencies:
+  - python=3.11
+  - pip
+  - pip:
+      - -r requirements.txt
+      - -e .

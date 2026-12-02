@@ -1,0 +1,61 @@
+{
+  "model": "runs/stage3_fade_t50_s0/fade/w0.80/model.zip",
+  "stage": "stage3_full_catch",
+  "episodes": 1000,
+  "success_rate": 0.518,
+  "ci_low": 0.48702012301568326,
+  "ci_high": 0.5488421086352068,
+  "outcomes": {
+    "miss": 377,
+    "catch": 518,
+    "fuel_exhausted": 105
+  },
+  "clause_failures": {
+    "radial": 278,
+    "lateral_speed": 69,
+    "grip": 84,
+    "azimuth": 28,
+    "vertical_speed": 77,
+    "tilt": 1
+  },
+  "terminal_errors": {
+    "vertical_speed": {
+      "median": 1.6214264826236773,
+      "p90": 1.974246788312437,
+      "best": 0.13529642902942365
+    },
+    "lateral_speed": {
+      "median": 0.5281422791614853,
+      "p90": 0.8953904613795272,
+      "best": 0.009872518129438746
+    },
+    "radial_error": {
+      "median": 0.5164806239855348,
+      "p90": 2.6071091136829865,
+      "best": 0.00200338940602407
+    },
+    "azimuth_error": {
+      "median": 0.024974819161905693,
+      "p90": 0.06112315442926404,
+      "best": 0.00016689863848018405
+    },
+    "tilt": {
+      "median": 0.02899537480738155,
+      "p90": 0.045679193751473134,
+      "best": 0.0028984957400761853
+    },
+    "angular_rate": {
+      "median": 0.018576845118319217,
+      "p90": 0.03473294881141474,
+      "best": 0.0009308234424729968
+    }
+  },
+  "fuel_mean": 4436.266265114291,
+  "return_mean": 163.5463832010154,
+  "control_share": {
+    "controller_weight": 0.8,
+    "mean_abs_controller": 0.21749038432407064,
+    "mean_abs_policy": 0.2043712115597835,
+    "policy_share": 0.4844508567593113
+  }
+}

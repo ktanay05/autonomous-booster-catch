@@ -1,0 +1,6 @@
+{
+  "steps": 500016,
+  "success_rate": 0.98,
+  "episodes": 100,
+  "stage": "stage2_fixed_azimuth"
+}
