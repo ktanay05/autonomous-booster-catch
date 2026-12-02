@@ -11,6 +11,8 @@ checkpoints that reproduce the results below.
 
 **Authors:** Tanay Kumar, Priyank Dubey
 
+**Video:** [project overview on YouTube (about 6 min)](https://youtu.be/D9tDWOWoL_4)
+
 <p align="center">
   <img src="docs/media/stage3_catch.gif" width="760" alt="A booster descends and is caught by the tower arms (shipped stage 3 policy, 2x speed)">
 </p>
@@ -277,8 +279,8 @@ python scripts/visualize.py figures --model checkpoints/stage3_residual/model.zi
 
 <p align="center"><i>Shipped stage 3 policy on 40 episodes (seeds 1000-1039, 23 catches): 3D trajectories, top-down approach, one catch over time, and terminal states against the catch tolerances.</i></p>
 
-Full-resolution videos are attached to the
-[GitHub releases](https://github.com/ktanay05/autonomous-booster-catch/releases).
+An overview of the whole project, including rollout videos, is on
+[YouTube](https://youtu.be/D9tDWOWoL_4).
 
 ## The task
 
